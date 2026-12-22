@@ -1,0 +1,118 @@
+name: LocalTypeless
+options:
+  bundleIdPrefix: com.localtypeless
+  deploymentTarget:
+    iOS: "27.0"
+  xcodeVersion: "27.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+packages:
+  LocalTypelessCore:
+    path: Packages/LocalTypelessCore
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ENABLE_BITCODE: NO
+    DEAD_CODE_STRIPPING: YES
+    CLANG_ENABLE_MODULES: YES
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      SWIFT_COMPILATION_MODE: wholemodule
+      VALIDATE_PRODUCT: NO
+
+targets:
+  LocalTypeless:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: App/LocalTypeless
+    dependencies:
+      - package: LocalTypelessCore
+        product: LocalTypelessIPC
+      - package: LocalTypelessCore
+        product: LocalTypelessEngine
+      - target: LocalTypelessKeyboard
+        embed: true
+      - target: LocalTypelessWidgets
+        embed: true
+    settings:
+      base:
+        PRODUCT_NAME: LocalTypeless
+        PRODUCT_BUNDLE_IDENTIFIER: com.localtypeless.app
+        INFOPLIST_FILE: App/Config/LocalTypeless-Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: App/Config/LocalTypeless.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SKIP_INSTALL: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: NO
+
+  LocalTypelessKeyboard:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: App/LocalTypelessKeyboard
+    dependencies:
+      - package: LocalTypelessCore
+        product: LocalTypelessIPC
+    settings:
+      base:
+        PRODUCT_NAME: LocalTypelessKeyboard
+        PRODUCT_BUNDLE_IDENTIFIER: com.localtypeless.app.keyboard
+        INFOPLIST_FILE: App/Config/Keyboard-Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: App/Config/Keyboard.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: NO
+
+  LocalTypelessWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: App/LocalTypelessWidgets
+    dependencies:
+      - package: LocalTypelessCore
+        product: LocalTypelessIPC
+    settings:
+      base:
+        PRODUCT_NAME: LocalTypelessWidgets
+        PRODUCT_BUNDLE_IDENTIFIER: com.localtypeless.app.widgets
+        INFOPLIST_FILE: App/Config/Widgets-Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: App/Config/Widgets.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: NO
+
+schemes:
+  LocalTypeless:
+    build:
+      targets:
+        LocalTypeless: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

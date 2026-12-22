@@ -1,0 +1,57 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode & XcodeGen generated projects
+*.xcodeproj
+*.xcworkspace
+!Packages/**/Package.swift
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.xcuserdatad
+*.xcscmblueprint
+DerivedData/
+*.hmap
+*.dSYM
+*.dSYM.zip
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Build & Release Artifacts
+build/
+dist/
+*.xcarchive
+*.ipa
+*.ipa.sha256
+*.app
+*.appex
+
+# Signing credentials (never commit!)
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+*.key
+*.pem
+
+# Downloaded model weights & caches (fetched in-app at runtime)
+*.aimodel/
+*.mlmodelc/
+*.mlirb
+*.f16
+*.npy
+*.safetensors
+coreai-cache/
+LocalTypelessModels/
+
+# Editor & Misc
+.vscode/
+.idea/
+*.swp
+*.log
+tmp/

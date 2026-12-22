@@ -1,0 +1,218 @@
+name: iOS Release (Unsigned IPA)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to publish (e.g. v0.1.0). Leave empty for artifact only."
+        required: false
+        type: string
+      version:
+        description: "Optional MARKETING_VERSION override (defaults to tag without leading 'v', or 0.1.0)."
+        required: false
+        type: string
+      prerelease:
+        description: "Mark published release as prerelease."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-package:
+    name: Build & Package Unsigned IPA (xcode-27)
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect toolchain & available SDKs
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+          xcodebuild -showsdks
+          xcrun simctl list runtimes || true
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Resolve version & release metadata
+        id: meta
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          RELEASE_TAG=""
+          SHOULD_RELEASE="false"
+
+          if [[ "$REF" == refs/tags/v* ]]; then
+            RELEASE_TAG="$REF_NAME"
+            SHOULD_RELEASE="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_RELEASE_TAG" ]; then
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+            SHOULD_RELEASE="true"
+          fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          elif [ -n "$RELEASE_TAG" ]; then
+            VERSION="${RELEASE_TAG#v}"
+          else
+            VERSION="0.1.0"
+          fi
+
+          PRERELEASE="false"
+          if [ "$INPUT_PRERELEASE" = "true" ]; then
+            PRERELEASE="true"
+          elif [[ "$RELEASE_TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "build_number=$RUN_NUMBER"
+            echo "release_tag=$RELEASE_TAG"
+            echo "should_release=$SHOULD_RELEASE"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved version=$VERSION build=$RUN_NUMBER should_release=$SHOULD_RELEASE release_tag=$RELEASE_TAG prerelease=$PRERELEASE"
+
+      - name: Generate Xcode project with XcodeGen
+        run: |
+          xcodegen generate --spec project.yml
+          ls -la LocalTypeless.xcodeproj
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LocalTypeless.xcodeproj \
+            -scheme LocalTypeless
+
+      - name: Run LocalTypelessCore unit tests (macOS 27)
+        working-directory: Packages/LocalTypelessCore
+        run: |
+          xcodebuild -list
+          SCHEME="$(xcodebuild -list -json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          schemes = data.get("workspace", {}).get("schemes") or data.get("project", {}).get("schemes") or []
+          preferred = next((s for s in schemes if s == "LocalTypelessCore-Package"), None)
+          if not preferred:
+              preferred = next((s for s in schemes if s.endswith("-Package") or s == "LocalTypelessCore"), None)
+          print(preferred or (schemes[0] if schemes else ""))
+          ')"
+          if [ -z "$SCHEME" ]; then
+            echo "ERROR: Could not determine SPM scheme for LocalTypelessCore" >&2
+            exit 1
+          fi
+          echo "Testing scheme: $SCHEME"
+          xcodebuild test \
+            -scheme "$SCHEME" \
+            -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/spm-dd" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Archive unsigned Release build (iphoneos arm64)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          xcodebuild archive \
+            -project LocalTypeless.xcodeproj \
+            -scheme LocalTypeless \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/LocalTypeless.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER=""
+
+      - name: Package & verify unsigned IPA
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          chmod +x scripts/package_ipa.sh
+          ./scripts/package_ipa.sh \
+            --app "$RUNNER_TEMP/LocalTypeless.xcarchive/Products/Applications/LocalTypeless.app" \
+            --version "$VERSION" \
+            --out-dir build
+          ls -lh build/
+          cat build/*.sha256
+
+      - name: Write job summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          {
+            echo "## Local Typeless Unsigned IPA"
+            echo ""
+            echo "- Version: \`${VERSION}\` (build \`${BUILD_NUMBER}\`)"
+            echo "- Runner: \`xcode-27\` (macOS 27 / iOS 27 SDK, \`arm64\`)"
+            echo "- Artifact: \`build/LocalTypeless-${VERSION}-unsigned.ipa\`"
+            echo "- SHA-256: \`$(cat build/*.sha256)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalTypeless-${{ steps.meta.outputs.version }}-unsigned-ipa
+          path: |
+            build/LocalTypeless-*.ipa
+            build/LocalTypeless-*.ipa.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: Local Typeless ${{ steps.meta.outputs.release_tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            build/LocalTypeless-*.ipa
+            build/LocalTypeless-*.ipa.sha256
+          body: |
+            Unsigned / ad-hoc-signed IPA for **iPhone (A17 Pro+, iOS 27.0+)**.
+
+            - **Self-signing:** Install with SideStore, AltStore, Feather, Sideloadly, TrollStore, or Xcode (3 App IDs total: Main App + Keyboard + Live Activity Widget — fits free Apple ID limits).
+            - **Models (not bundled):** Download **Qwen3-ASR-1.7B** (2.14 GiB) and **Qwen3.5-0.8B-Base** (0.86 GiB) inside the app on first launch (`huggingface.co` or `hf-mirror.com`, resumable + SHA-256 verified). Recommended free space: ≥15 GB.
+            - **Integrity:** Verify with `shasum -a 256 -c LocalTypeless-*.ipa.sha256`.

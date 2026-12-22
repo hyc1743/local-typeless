@@ -1,0 +1,96 @@
+Local Typeless
+Copyright 2026 Local Typeless contributors (https://github.com/hyc1743/local-typeless).
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Clean-Room Implementation Notice
+--------------------------------
+No source code was copied, vendored, or derived from `luokelabs/roundtable-demo`.
+`luokelabs/roundtable-demo` carries no open-source license and states that its code is
+for internal use only. All Swift runtime, audio, tokenizer, model store, IPC, and UI
+code in this repository is an independent clean-room implementation built solely on
+public Apple frameworks (`CoreAI`, `CoreML`, `IOSurface`, `Accelerate`, `AVFoundation`,
+`ActivityKit`, `WidgetKit`, `AppIntents`, `SwiftUI`, `UIKit`, `CryptoKit`) and the
+permissively licensed specifications, algorithms, and artifacts listed below.
+
+Third-Party & Upstream Attributions
+-----------------------------------
+
+1. luokelabs/qwen3-asr-ane
+   https://github.com/luokelabs/qwen3-asr-ane
+   Copyright 2026 the qwen3-asr-ane authors (Luoke Labs)
+   License: Apache License 2.0
+   Role: Reference specifications and algorithms from the Python runtime (`asr_ane.py`,
+   `transcribe.py`), encoder/decoder tensor layouts, mel spectrogram parameters,
+   prompt token format, draft verification strategy, and Core AI cache recovery notes.
+
+2. luokelabs/qwen3.5-0.8b-ane
+   https://github.com/luokelabs/qwen3.5-0.8b-ane
+   Copyright 2026 the qwen3.5-0.8b-ane authors (Luoke Labs)
+   License: Apache License 2.0
+   Role: Reference specifications and algorithms from the Python runtime (`tree_ane.py`,
+   `tidy.py`), `examples/prompt.txt` English spoken-cleanup few-shot template, prefix
+   caching, DeltaNet tree-entry commit math, and engineering notes.
+
+3. ANEMLL Forge (`coreai/swift_bridge/CoreAIBridge.swift`)
+   https://github.com/Anemll/anemll-forge
+   Commit: 703131ebaa8fb43180926e2fbe4480ceaa445bdf
+   Copyright (c) 2026 ANEMLL contributors
+   License: MIT License
+   Role: Public `CoreAI` + `IOSurface` Swift bridge design pattern (host-owned KV
+   chunked execution and NDArray IOSurface view binding).
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+4. Qwen/Qwen3-ASR-1.7B
+   https://huggingface.co/Qwen/Qwen3-ASR-1.7B
+   https://github.com/QwenLM/Qwen3-ASR
+   Copyright 2026 Alibaba Cloud
+   License: Apache License 2.0
+   Role: Original base speech recognition model.
+
+5. Qwen/Qwen3.5-0.8B-Base
+   https://huggingface.co/Qwen/Qwen3.5-0.8B-Base
+   Copyright Alibaba Cloud
+   License: Apache License 2.0
+   Role: Original base language model used for spoken-text cleanup.
+
+6. luokelabs/Qwen3-ASR-1.7B-CoreAI-ANE
+   https://huggingface.co/luokelabs/Qwen3-ASR-1.7B-CoreAI-ANE
+   License: Apache License 2.0
+   Role: Pre-converted and quantized Core ML / Core AI ANE model weights derived from
+   `Qwen/Qwen3-ASR-1.7B` (via `mlx-community/Qwen3-ASR-1.7B-8bit`, Apache-2.0).
+   NOT bundled in this repository or in release `.ipa` files; downloaded on-device by
+   the user at runtime together with its own LICENSE and NOTICE.
+
+7. luokelabs/Qwen3.5-0.8B-Base-CoreAI-ANE
+   https://huggingface.co/luokelabs/Qwen3.5-0.8B-Base-CoreAI-ANE
+   License: Apache License 2.0
+   Role: Pre-converted and quantized Core AI ANE model weights derived from
+   `Qwen/Qwen3.5-0.8B-Base`.
+   NOT bundled in this repository or in release `.ipa` files; downloaded on-device by
+   the user at runtime together with its own LICENSE and NOTICE.
+
+Additional Upstream References
+------------------------------
+- Hugging Face `transformers` (Apache License 2.0): GPT-2 byte-level BPE tokenizer and
+  WhisperFeatureExtractor log-mel filterbank specifications.
+- `mlx-audio` (https://github.com/Blaizzy/mlx-audio, MIT License): Qwen3-ASR prompt
+  framing and tail-padding behavior as referenced by `qwen3-asr-ane`.
+- `mlx-community/Qwen3-ASR-1.7B-8bit` (Apache License 2.0): Source checkpoint used by
+  Luoke Labs to export `Qwen3-ASR-1.7B-CoreAI-ANE`.
