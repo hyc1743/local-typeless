@@ -19,7 +19,7 @@ public enum MemoryMonitor {
         #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
         let bytes = os_proc_available_memory()
         guard bytes > 0 else { return 0 }
-        return Int(bytes / UInt64(bytesPerMiB))
+        return bytes / bytesPerMiB
         #elseif os(macOS)
         var vmStats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
