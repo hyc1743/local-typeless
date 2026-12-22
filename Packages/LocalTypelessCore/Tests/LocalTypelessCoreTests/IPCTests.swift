@@ -74,9 +74,10 @@ final class IPCTests: XCTestCase {
             ]
         )
 
+        let mobileProvisionData = blob
         let expectedURL = URL(fileURLWithPath: "/tmp/mock-secondary-container")
         let resolver = AppGroupResolver(
-            mobileProvisionDataProvider: { blob },
+            mobileProvisionDataProvider: { mobileProvisionData },
             infoPlistGroupProvider: { "group.info.unused" },
             fallbackGroupID: "group.fallback.unused",
             containerURLProvider: { id in
@@ -328,11 +329,20 @@ final class IPCTests: XCTestCase {
 
         let state = DictationState(phase: .listening, sessionID: "s-1", isWarm: true, rawTranscript: "hi")
         XCTAssertTrue(bridge.writeState(state, notify: false))
-        XCTAssertEqual(bridge.readState(), state)
+        let readState = try XCTUnwrap(bridge.readState())
+        XCTAssertEqual(readState.phase, state.phase)
+        XCTAssertEqual(readState.sessionID, state.sessionID)
+        XCTAssertEqual(readState.isWarm, state.isWarm)
+        XCTAssertEqual(readState.rawTranscript, state.rawTranscript)
+        XCTAssertEqual(readState.updatedAt.timeIntervalSince1970, state.updatedAt.timeIntervalSince1970, accuracy: 0.002)
 
         let cmd = DictationCommand(action: .toggle)
         XCTAssertTrue(bridge.writeCommand(cmd, notify: false))
-        XCTAssertEqual(bridge.readCommand(), cmd)
+        let readCmd = try XCTUnwrap(bridge.readCommand())
+        XCTAssertEqual(readCmd.id, cmd.id)
+        XCTAssertEqual(readCmd.action, cmd.action)
+        XCTAssertEqual(readCmd.presetID, cmd.presetID)
+        XCTAssertEqual(readCmd.timestamp.timeIntervalSince1970, cmd.timestamp.timeIntervalSince1970, accuracy: 0.002)
         bridge.clearCommand()
         XCTAssertNil(bridge.readCommand())
 

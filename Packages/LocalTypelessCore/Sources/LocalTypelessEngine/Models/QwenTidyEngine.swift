@@ -378,7 +378,7 @@ public final class QwenTidyEngine {
 
     /// Trims decoded output at the first line break (`\n` / `\r`).
     public static func cleanOutputLine(_ decoded: String) -> String {
-        let line = decoded.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" }).first
+        let line = decoded.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).first
             .map(String.init) ?? decoded
         return line.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -942,7 +942,7 @@ public final class QwenTidyEngine {
                 break
             }
             let tailDecoded = tok.decode(Array(out.suffix(8)), skipSpecialTokens: false)
-            if tailDecoded.contains("\n") || tailDecoded.contains("\r") {
+            if tailDecoded.contains(where: { $0.isNewline }) {
                 break
             }
             if Self.hasRunawayRepeat(out) {
