@@ -223,9 +223,9 @@ public final class ModelDownloader: @unchecked Sendable {
         let totalFiles = spec.files.count
         let totalBytes = spec.totalBytes
 
-        lock.lock()
-        cancelledKinds.remove(kind)
-        lock.unlock()
+        _ = lock.withLock {
+            cancelledKinds.remove(kind)
+        }
 
         do {
             try ensureExcludedDirectory(at: rootDirectory)
@@ -521,21 +521,22 @@ public final class ModelDownloader: @unchecked Sendable {
             onBytes: onBytes
         )
 
-        lock.lock()
-        let alreadyCancelled = cancelledKinds.contains(kind)
-        if !alreadyCancelled {
-            activeCancellers[kind] = { transfer.cancel() }
+        let alreadyCancelled: Bool = lock.withLock {
+            let cancelled = cancelledKinds.contains(kind)
+            if !cancelled {
+                activeCancellers[kind] = { transfer.cancel() }
+            }
+            return cancelled
         }
-        lock.unlock()
 
         if alreadyCancelled {
             throw ModelDownloaderError.cancelled
         }
 
         defer {
-            lock.lock()
-            activeCancellers.removeValue(forKey: kind)
-            lock.unlock()
+            _ = lock.withLock {
+                activeCancellers.removeValue(forKey: kind)
+            }
         }
 
         try await withTaskCancellationHandler {

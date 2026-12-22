@@ -124,7 +124,7 @@ public final class MmapMatrix: @unchecked Sendable {
             _ = munmap(base, size)
         }
         if fd >= 0 {
-            _ = platformClose(fd)
+            _ = Self.platformClose(fd)
         }
     }
 

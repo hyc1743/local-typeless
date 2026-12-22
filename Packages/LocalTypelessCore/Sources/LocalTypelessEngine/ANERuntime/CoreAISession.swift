@@ -559,7 +559,7 @@ private func mapScalarType(_ coreAI: NDArray.ScalarType) -> TensorScalarType? {
     case .int64: return .int64
     case .float64: return .float64
     case .bool: return .bool
-    @unknown default: return nil
+    default: return nil
     }
 }
 

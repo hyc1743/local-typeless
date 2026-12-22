@@ -73,7 +73,7 @@ public final class AudioCaptureService: @unchecked Sendable {
     }
 
     deinit {
-        stopRecordingInternal()
+        _ = stopRecordingInternal()
         stopWarmKeepAlive()
         let center = NotificationCenter.default
         for token in observerTokens {

@@ -378,7 +378,7 @@ public final class QwenTidyEngine {
 
     /// Trims decoded output at the first line break (`\n` / `\r`).
     public static func cleanOutputLine(_ decoded: String) -> String {
-        let line = decoded.split(whereSeparator: { $0 == "\n" || $0 == "\r" }, maxSplits: 1, omittingEmptySubsequences: false).first
+        let line = decoded.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" }).first
             .map(String.init) ?? decoded
         return line.trimmingCharacters(in: .whitespacesAndNewlines)
     }
