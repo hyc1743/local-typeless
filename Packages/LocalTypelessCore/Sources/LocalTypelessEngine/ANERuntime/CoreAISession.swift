@@ -758,39 +758,45 @@ public final class CoreAIBinding {
     /// Runs the bound Core AI function once. Callers must serialize overlapping runs touching shared buffers.
     public func run() async throws {
         var inViews = InferenceFunction.Inputs()
-        for pair in inputPairs {
-            let b = pair.buffer
-            let raw = NDArray.RawView(
-                ioSurface: b.surface,
-                scalarType: toCoreAIScalarType(b.scalarType),
-                shape: b.shape,
-                strides: b.strides
+        for i in 0..<inputPairs.count {
+            let b = inputPairs[i].buffer
+            let s = b.surface
+            let ty = toCoreAIScalarType(b.scalarType)
+            inViews.insert(
+                _overrideLifetime(
+                    NDArray.RawView(ioSurface: s, scalarType: ty, shape: b.shape, strides: b.strides),
+                    borrowing: self
+                ),
+                for: inputPairs[i].name
             )
-            inViews.insert(_overrideLifetime(raw, borrowing: self), for: pair.name)
         }
 
         var stViews = InferenceFunction.MutableViews()
-        for pair in statePairs {
-            let b = pair.buffer
-            let raw = NDArray.MutableRawView(
-                ioSurface: b.surface,
-                scalarType: toCoreAIScalarType(b.scalarType),
-                shape: b.shape,
-                strides: b.strides
+        for i in 0..<statePairs.count {
+            let b = statePairs[i].buffer
+            let s = b.surface
+            let ty = toCoreAIScalarType(b.scalarType)
+            stViews.insert(
+                _overrideLifetime(
+                    NDArray.MutableRawView(ioSurface: s, scalarType: ty, shape: b.shape, strides: b.strides),
+                    borrowing: self
+                ),
+                for: statePairs[i].name
             )
-            stViews.insert(_overrideLifetime(raw, borrowing: self), for: pair.name)
         }
 
         var outViews = InferenceFunction.MutableViews()
-        for pair in outputPairs {
-            let b = pair.buffer
-            let raw = NDArray.MutableRawView(
-                ioSurface: b.surface,
-                scalarType: toCoreAIScalarType(b.scalarType),
-                shape: b.shape,
-                strides: b.strides
+        for i in 0..<outputPairs.count {
+            let b = outputPairs[i].buffer
+            let s = b.surface
+            let ty = toCoreAIScalarType(b.scalarType)
+            outViews.insert(
+                _overrideLifetime(
+                    NDArray.MutableRawView(ioSurface: s, scalarType: ty, shape: b.shape, strides: b.strides),
+                    borrowing: self
+                ),
+                for: outputPairs[i].name
             )
-            outViews.insert(_overrideLifetime(raw, borrowing: self), for: pair.name)
         }
 
         _ = try await function.fn.run(inputs: inViews, states: stViews, outputViews: outViews)
