@@ -161,6 +161,8 @@ private struct OrbPressStyle: ButtonStyle {
 }
 
 /// Smooth reactive 7-bar waveform equalizer.
+/// Displays distinct flat muted dots when listening at level == 0 so real mic silence
+/// is visually unmistakable from live speech input.
 struct WaveformBarsView: View {
     let level: Float
     let isActive: Bool
@@ -171,19 +173,47 @@ struct WaveformBarsView: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isActive)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
+            let clampedLevel = max(0, min(1, level))
+            let isSilentListening = isActive && clampedLevel <= 0.0005
+            let isSpeechActive = isActive && clampedLevel > 0.02
+
             HStack(spacing: 5) {
                 ForEach(0..<weights.count, id: \.self) { index in
-                    let wave = isActive ? (0.65 + 0.35 * sin(t * 9.0 + Double(index) * 0.9)) : 0.2
-                    let height = isActive
-                        ? max(6, CGFloat(max(0.08, level)) * 34 * weights[index] * CGFloat(wave) + 6)
-                        : 6 + 6 * weights[index] * 0.45
+                    let w = weights[index]
+                    let wave = 0.5 + 0.5 * sin(t * 9.0 + Double(index) * 0.85)
+                    let height: CGFloat = {
+                        if !isActive {
+                            return 6 + 5 * w * 0.45
+                        }
+                        if isSilentListening {
+                            return 4.5
+                        }
+                        if isSpeechActive {
+                            let shaped = 0.62 + 0.38 * wave
+                            return max(7, CGFloat(clampedLevel) * 34 * w * CGFloat(shaped) + 6)
+                        }
+                        // Crisp breathing minimal wave for very low non-zero input (0 < level <= 0.02)
+                        return 6 + CGFloat(2.5 + 4.5 * wave) * w
+                    }()
+
+                    let fillColor: Color = {
+                        if !isActive {
+                            return tint.opacity(0.26)
+                        }
+                        if isSilentListening {
+                            return Color.secondary.opacity(0.45)
+                        }
+                        return isSpeechActive ? tint : tint.opacity(0.75)
+                    }()
+
                     Capsule()
-                        .fill(isActive ? tint : tint.opacity(0.28))
+                        .fill(fillColor)
                         .frame(width: 4.5, height: height)
-                        .animation(.easeOut(duration: 0.1), value: height)
                 }
             }
             .frame(height: 40)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(isSilentListening ? "Microphone silent" : (isActive ? "Audio level active" : "Waveform idle"))
         }
     }
 }

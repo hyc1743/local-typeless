@@ -45,6 +45,9 @@ public enum SharedConstants {
     public static let commandFileName = "command.json"
     public static let historyFileName = "history.json"
     public static let settingsFileName = "settings.json"
+    public static let keyboardHeartbeatFileName = "keyboard.json"
+    public static let lastCommittedSessionFileName = "last_committed_session.json"
+    public static let lastCommittedSessionKey = "localtypeless.keyboard.lastCommittedSessionID"
 
     // Host app local model storage folder names (under Application Support).
     public static let modelsDirectoryName = "LocalTypelessModels"

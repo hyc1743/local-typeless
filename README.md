@@ -119,7 +119,7 @@ Download the latest `LocalTypeless-<version>-unsigned.ipa` (and `.sha256`) from 
 
 Verify checksum (optional / 校验完整性):
 ```bash
-shasum -a 256 -c LocalTypeless-0.1.0-unsigned.ipa.sha256
+shasum -a 256 -c LocalTypeless-0.1.1-unsigned.ipa.sha256
 ```
 
 ### Supported Installers · 支持的安装方式
@@ -200,7 +200,7 @@ xcodebuild archive \
 # 4. Package & verify deterministic IPA (ad-hoc signed w/ entitlements embedded; add --no-adhoc-sign to skip)
 ./scripts/package_ipa.sh \
   --app build/LocalTypeless.xcarchive/Products/Applications/LocalTypeless.app \
-  --version 0.1.0 \
+  --version 0.1.1 \
   --out-dir build
 ```
 

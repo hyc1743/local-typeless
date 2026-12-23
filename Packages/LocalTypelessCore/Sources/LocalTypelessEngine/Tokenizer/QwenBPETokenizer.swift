@@ -1,4 +1,5 @@
 import Foundation
+import LocalTypelessIPC
 
 /// Errors thrown while loading Qwen BPE tokenizer files.
 public enum QwenTokenizerError: Error, LocalizedError, Sendable {
@@ -152,11 +153,18 @@ public final class QwenBPETokenizer: @unchecked Sendable {
 
         var specialTokens: [String: Int] = [:]
         var addedTokens: [String: Int] = [:]
-        if let configURL = tokenizerConfigURL,
-           let configData = try? Data(contentsOf: configURL) {
-            let decoded = Self.parseTokenizerConfigAddedTokens(data: configData)
-            specialTokens = decoded.specialTokens
-            addedTokens = decoded.addedTokens
+        if let configURL = tokenizerConfigURL {
+            do {
+                let configData = try Data(contentsOf: configURL)
+                let decoded = Self.parseTokenizerConfigAddedTokens(data: configData)
+                specialTokens = decoded.specialTokens
+                addedTokens = decoded.addedTokens
+            } catch {
+                DiagnosticsLog.shared.warning(
+                    "tokenizer",
+                    "Failed to read tokenizer_config.json at \(configURL.lastPathComponent): \(error.localizedDescription)"
+                )
+            }
         }
 
         self.init(
@@ -477,8 +485,17 @@ public final class QwenBPETokenizer: @unchecked Sendable {
         specialTokens: [String: Int],
         addedTokens: [String: Int]
     ) {
-        guard let decoded = try? JSONDecoder().decode(RawTokenizerConfig.self, from: data),
-              let table = decoded.added_tokens_decoder else {
+        let decoded: RawTokenizerConfig
+        do {
+            decoded = try JSONDecoder().decode(RawTokenizerConfig.self, from: data)
+        } catch {
+            DiagnosticsLog.shared.warning(
+                "tokenizer",
+                "Failed to decode tokenizer_config.json added_tokens_decoder: \(error.localizedDescription)"
+            )
+            return ([:], [:])
+        }
+        guard let table = decoded.added_tokens_decoder else {
             return ([:], [:])
         }
         var specialTokens: [String: Int] = [:]

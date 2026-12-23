@@ -232,6 +232,61 @@ final class AudioTokenizerStoreTests: XCTestCase {
         XCTAssertTrue(AudioCaptureService.isSilent([Float](repeating: 0.0, count: 1600)))
         XCTAssertTrue(AudioCaptureService.isSilent([Float](repeating: 0.002, count: 1600), threshold: 0.008))
         XCTAssertFalse(AudioCaptureService.isSilent([Float](repeating: 0.05, count: 1600), threshold: 0.008))
+
+        // Quiet speech burst (0.2s @ 0.005) buffered by long silence must NOT be dropped.
+        var paddedSpeech = [Float](repeating: 0.0, count: 32_000) // 2.0s total
+        for i in 12_800..<16_000 { // 0.2s burst in the middle
+            paddedSpeech[i] = 0.005
+        }
+        let metrics = AudioCaptureService.computeMetrics(paddedSpeech, sampleRate: 16_000)
+        XCTAssertEqual(metrics.peak, 0.005, accuracy: 1e-6)
+        XCTAssertLessThan(metrics.rms, 0.002) // Whole-clip RMS is diluted by silence.
+        XCTAssertEqual(metrics.maxWindowRMS, 0.005, accuracy: 1e-5)
+        XCTAssertFalse(AudioCaptureService.isSilent(paddedSpeech))
+
+        // Truly quiet noise floor stays silent.
+        let noiseFloor = [Float](repeating: 0.0005, count: 16_000)
+        XCTAssertTrue(AudioCaptureService.isSilent(noiseFloor))
+
+        // Single non-finite sample does not poison computeMetrics.
+        let withNaN: [Float] = [Float.nan, Float.infinity, 0.01, -0.01]
+        let nanMetrics = AudioCaptureService.computeMetrics(withNaN, sampleRate: 16_000)
+        XCTAssertTrue(nanMetrics.rms.isFinite)
+        XCTAssertTrue(nanMetrics.peak.isFinite)
+        XCTAssertTrue(nanMetrics.maxWindowRMS.isFinite)
+        XCTAssertEqual(nanMetrics.peak, 0.01, accuracy: 1e-6)
+    }
+
+    func testAudioMeterLevelDBFSMapping() {
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: 0), 0)
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: 1e-7), 0)
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: .nan), 0)
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: -0.2), 0)
+
+        // -52 dBFS threshold maps to 0; -10 dBFS and louder clamp to 1.
+        let neg52 = powf(10.0, -52.0 / 20.0)
+        let neg31 = powf(10.0, -31.0 / 20.0)
+        let neg10 = powf(10.0, -10.0 / 20.0)
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: neg52), 0.0, accuracy: 1e-3)
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: neg31), 0.5, accuracy: 1e-2)
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: neg10), 1.0, accuracy: 1e-3)
+        XCTAssertEqual(AudioCaptureService.meterLevel(rms: 0.9), 1.0)
+
+        // Quiet speech (~0.01 RMS / -40 dBFS) should produce clearly visible meter movement.
+        XCTAssertGreaterThan(AudioCaptureService.meterLevel(rms: 0.01), 0.25)
+    }
+
+    func testMelSpectrogramSanitizesNonFiniteSamples() {
+        let extractor = MelSpectrogram()
+        var samples = [Float](repeating: 0.05, count: 16_000)
+        samples[100] = .nan
+        samples[500] = .infinity
+        samples[1200] = -.infinity
+
+        let (mel, validFrames) = extractor.compute(samples: samples, maxFrames: 800)
+        XCTAssertEqual(validFrames, 100)
+        XCTAssertEqual(mel.count, 128 * 800)
+        XCTAssertTrue(mel.allSatisfy(\.isFinite))
     }
 
     // MARK: - ModelManifest & ModelDownloader

@@ -38,10 +38,10 @@ struct RootView: View {
                     .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                     .padding(.top, 10)
                     .transition(.move(edge: .top).combined(with: .opacity))
-                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: coordinator.toastMessage)
                     .allowsHitTesting(false)
             }
         }
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: coordinator.toastMessage)
         .sheet(isPresented: $coordinator.isShowingOnboarding) {
             OnboardingView()
                 .environmentObject(coordinator)

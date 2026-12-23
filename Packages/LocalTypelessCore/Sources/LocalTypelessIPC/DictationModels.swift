@@ -52,6 +52,54 @@ public struct WordAlternative: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Structured reason describing how the most recent dictation attempt ended.
+public enum DictationOutcomeKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case success
+    case noAudioReceived
+    case tooShort
+    case tooQuiet
+    case emptyASR
+    case cancelled
+    case failed
+}
+
+/// User-visible summary and diagnostic detail for the most recent dictation attempt.
+public struct DictationOutcome: Codable, Sendable, Equatable {
+    public var kind: DictationOutcomeKind
+    public var message: String
+    public var detail: String?
+    public var timestamp: Date
+
+    public init(
+        kind: DictationOutcomeKind,
+        message: String,
+        detail: String? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.kind = kind
+        self.message = message
+        self.detail = detail
+        self.timestamp = timestamp
+    }
+}
+
+/// Liveness and Full Access telemetry written by the keyboard extension into the App Group.
+public struct KeyboardHeartbeat: Codable, Sendable, Equatable {
+    public var lastSeenAt: Date
+    public var hasFullAccess: Bool
+    public var lastCommittedSessionID: String?
+
+    public init(
+        lastSeenAt: Date = Date(),
+        hasFullAccess: Bool,
+        lastCommittedSessionID: String? = nil
+    ) {
+        self.lastSeenAt = lastSeenAt
+        self.hasFullAccess = hasFullAccess
+        self.lastCommittedSessionID = lastCommittedSessionID
+    }
+}
+
 /// Live dictation state published by the host app and read by the keyboard/widget extensions.
 public struct DictationState: Codable, Sendable, Equatable {
     public var phase: DictationPhase
@@ -71,6 +119,8 @@ public struct DictationState: Codable, Sendable, Equatable {
     public var updatedAt: Date
     public var memoryAvailableMB: Int?
     public var asrOnlyMode: Bool
+    public var lastOutcome: DictationOutcome?
+    public var keyboardLastSeenAt: Date?
 
     public init(
         phase: DictationPhase = .idle,
@@ -89,7 +139,9 @@ public struct DictationState: Codable, Sendable, Equatable {
         alternatives: [[WordAlternative]]? = nil,
         updatedAt: Date = Date(),
         memoryAvailableMB: Int? = nil,
-        asrOnlyMode: Bool = false
+        asrOnlyMode: Bool = false,
+        lastOutcome: DictationOutcome? = nil,
+        keyboardLastSeenAt: Date? = nil
     ) {
         self.phase = phase
         self.sessionID = sessionID
@@ -108,6 +160,8 @@ public struct DictationState: Codable, Sendable, Equatable {
         self.updatedAt = updatedAt
         self.memoryAvailableMB = memoryAvailableMB
         self.asrOnlyMode = asrOnlyMode
+        self.lastOutcome = lastOutcome
+        self.keyboardLastSeenAt = keyboardLastSeenAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -129,6 +183,8 @@ public struct DictationState: Codable, Sendable, Equatable {
         self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
         self.memoryAvailableMB = try container.decodeIfPresent(Int.self, forKey: .memoryAvailableMB)
         self.asrOnlyMode = try container.decodeIfPresent(Bool.self, forKey: .asrOnlyMode) ?? false
+        self.lastOutcome = try container.decodeIfPresent(DictationOutcome.self, forKey: .lastOutcome)
+        self.keyboardLastSeenAt = try container.decodeIfPresent(Date.self, forKey: .keyboardLastSeenAt)
     }
 
     /// Returns `true` when the host app reports an active warm background session with a fresh heartbeat.

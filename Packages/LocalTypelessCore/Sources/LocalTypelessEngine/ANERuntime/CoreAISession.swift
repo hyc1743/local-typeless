@@ -5,6 +5,7 @@
 // Anemll/anemll-forge (`coreai/swift_bridge/CoreAIBridge.swift`, commit 703131eb).
 
 import Foundation
+import LocalTypelessIPC
 
 #if canImport(CoreAI)
 import CoreAI
@@ -265,6 +266,25 @@ public struct TensorSpec: Sendable, Equatable {
         self.preferredStrides = preferredStrides
         self.minimumByteCount = minimumByteCount
         self.hasDynamicShape = hasDynamicShape
+    }
+
+    /// Returns a diagnostic message when a buffer's scalar type, shape, or strides do not match this spec.
+    public func layoutMismatchDescription(
+        context: String,
+        scalarType: TensorScalarType,
+        shape: [Int],
+        strides: [Int]
+    ) -> String? {
+        guard self.scalarType == scalarType else {
+            return "\(context) expects \(self.scalarType.rawValue), got \(scalarType.rawValue)."
+        }
+        if !self.hasDynamicShape, self.shape != shape {
+            return "\(context) expects shape \(self.shape), got \(shape)."
+        }
+        if !self.preferredStrides.isEmpty, self.preferredStrides != strides {
+            return "\(context) expects strides \(self.preferredStrides), got \(strides) (shape \(shape))."
+        }
+        return nil
     }
 }
 
@@ -700,15 +720,19 @@ public final class CoreAIBinding {
                         "\(function.name): unknown \(kind) '\(name)' (expected one of \(specs.keys.sorted()))."
                     )
                 }
-                guard spec.scalarType == buf.scalarType else {
-                    throw CoreAIRuntimeError.bindingMismatch(
-                        "\(function.name): \(kind) '\(name)' expects \(spec.scalarType.rawValue), got \(buf.scalarType.rawValue)."
-                    )
+                if let mismatch = spec.layoutMismatchDescription(
+                    context: "\(function.name): \(kind) '\(name)'",
+                    scalarType: buf.scalarType,
+                    shape: buf.shape,
+                    strides: buf.strides
+                ) {
+                    DiagnosticsLog.shared.error("coreai", mismatch)
+                    throw CoreAIRuntimeError.bindingMismatch(mismatch)
                 }
-                if !spec.hasDynamicShape, spec.shape != buf.shape {
-                    throw CoreAIRuntimeError.bindingMismatch(
-                        "\(function.name): \(kind) '\(name)' expects shape \(spec.shape), got \(buf.shape)."
-                    )
+                if !spec.hasDynamicShape, !buf.matchesLayout(of: spec) {
+                    let detail = "\(function.name): \(kind) '\(name)' layout mismatch — expects scalar=\(spec.scalarType.rawValue) shape=\(spec.shape) strides=\(spec.preferredStrides), got scalar=\(buf.scalarType.rawValue) shape=\(buf.shape) strides=\(buf.strides)."
+                    DiagnosticsLog.shared.error("coreai", detail)
+                    throw CoreAIRuntimeError.bindingMismatch(detail)
                 }
             }
         }
@@ -832,9 +856,15 @@ public final class CoreAISession {
     ) async throws -> CoreAISession {
         ANEEnvironment.configureBondedCompileMode()
         guard FileManager.default.fileExists(atPath: url.path) else {
+            DiagnosticsLog.shared.error("coreai", "Model bundle not found at \(url.path).")
             throw CoreAIRuntimeError.modelNotFound(url.path)
         }
-        try ANEEnvironment.checkMPSGraphVersionCompatibility(at: url)
+        do {
+            try ANEEnvironment.checkMPSGraphVersionCompatibility(at: url)
+        } catch {
+            DiagnosticsLog.shared.error("coreai", "MPSGraph version check failed for \(url.lastPathComponent): \(error)")
+            throw error
+        }
 
         let options: SpecializationOptions
         switch compute {
@@ -848,19 +878,44 @@ public final class CoreAISession {
             options = .default
         }
 
+        let loadStart = CFAbsoluteTimeGetCurrent()
+        let modelName = url.lastPathComponent
         do {
-            return try await attemptLoad(at: url, requestedFunctions: requestedFunctions, options: options)
+            let session = try await attemptLoad(at: url, requestedFunctions: requestedFunctions, options: options)
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
+            let fnNames = session.functions.keys.sorted().joined(separator: ",")
+            DiagnosticsLog.shared.info("coreai", "Loaded \(modelName) [\(fnNames)] in \(elapsedMs) ms.")
+            return session
         } catch {
+            let firstMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
             guard clearCacheOnRetry else {
-                throw CoreAIRuntimeError.modelLoadFailed("\(url.lastPathComponent): \(error)")
+                let detail = "\(modelName): \(error)"
+                DiagnosticsLog.shared.error("coreai", "Load failed after \(firstMs) ms (no retry): \(detail)")
+                throw CoreAIRuntimeError.modelLoadFailed(detail)
             }
-            try? ANEEnvironment.clearCoreAICache(forModelAt: url)
+            DiagnosticsLog.shared.warning(
+                "coreai",
+                "Load failed for \(modelName) after \(firstMs) ms (\(error)); clearing coreai-cache and retrying."
+            )
             do {
-                return try await attemptLoad(at: url, requestedFunctions: requestedFunctions, options: options)
-            } catch let retryError {
-                throw CoreAIRuntimeError.modelLoadFailed(
-                    "\(url.lastPathComponent) failed after cache clear: \(retryError)"
+                try ANEEnvironment.clearCoreAICache(forModelAt: url)
+            } catch let clearError {
+                DiagnosticsLog.shared.warning("coreai", "coreai-cache clear failed for \(modelName): \(clearError)")
+            }
+            do {
+                let session = try await attemptLoad(at: url, requestedFunctions: requestedFunctions, options: options)
+                let totalMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
+                let fnNames = session.functions.keys.sorted().joined(separator: ",")
+                DiagnosticsLog.shared.info(
+                    "coreai",
+                    "Loaded \(modelName) [\(fnNames)] on retry after cache clear in \(totalMs) ms."
                 )
+                return session
+            } catch let retryError {
+                let totalMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
+                let detail = "\(modelName) failed after cache clear: \(retryError)"
+                DiagnosticsLog.shared.error("coreai", "Load retry failed after \(totalMs) ms: \(detail)")
+                throw CoreAIRuntimeError.modelLoadFailed(detail)
             }
         }
     }

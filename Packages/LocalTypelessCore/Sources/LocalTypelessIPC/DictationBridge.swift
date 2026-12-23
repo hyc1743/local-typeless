@@ -147,12 +147,17 @@ public final class DictationBridge: @unchecked Sendable {
     )
 
     public let resolver: AppGroupResolver
-    public let appGroupStatus: AppGroupStatus
+    private var _appGroupStatus: AppGroupStatus
     private let fallbackDefaults: UserDefaults?
     private let defaultsKeyPrefix: String
     private let fileManager = FileManager.default
     private let lock = NSLock()
+    private let historyLock = NSLock()
     private var didLogUnavailable = false
+
+    public var appGroupStatus: AppGroupStatus {
+        lock.withLock { _appGroupStatus }
+    }
 
     public var isSharedContainerAvailable: Bool {
         appGroupStatus.isAvailable
@@ -164,17 +169,35 @@ public final class DictationBridge: @unchecked Sendable {
         defaultsKeyPrefix: String = "localtypeless.ipc."
     ) {
         self.resolver = resolver
-        self.appGroupStatus = resolver.resolve()
+        let initialStatus = resolver.resolve()
+        self._appGroupStatus = initialStatus
         self.fallbackDefaults = fallbackDefaults
         self.defaultsKeyPrefix = defaultsKeyPrefix
 
-        if appGroupStatus.isAvailable {
+        if initialStatus.isAvailable {
             Self.logger.debug(
-                "Resolved App Group \(self.appGroupStatus.resolvedGroupID ?? "unknown", privacy: .public) via \(self.appGroupStatus.source.rawValue, privacy: .public)"
+                "Resolved App Group \(initialStatus.resolvedGroupID ?? "unknown", privacy: .public) via \(initialStatus.source.rawValue, privacy: .public)"
             )
         } else {
             Self.logger.notice("App Group container unavailable; running in standalone fallback mode.")
         }
+    }
+
+    /// Re-runs `AppGroupResolver.resolve()` and updates the cached status snapshot.
+    @discardableResult
+    public func refreshAppGroupStatus() -> AppGroupStatus {
+        let updated = resolver.resolve()
+        lock.withLock {
+            _appGroupStatus = updated
+        }
+        if updated.isAvailable {
+            Self.logger.debug(
+                "Refreshed App Group \(updated.resolvedGroupID ?? "unknown", privacy: .public) via \(updated.source.rawValue, privacy: .public)"
+            )
+        } else {
+            Self.logger.notice("Refreshed App Group status: unavailable.")
+        }
+        return updated
     }
 
     /// Creates a deterministic JSON encoder preserving sub-second timestamp precision.
@@ -243,12 +266,16 @@ public final class DictationBridge: @unchecked Sendable {
     // MARK: - History
 
     public func readHistory() -> [DictationHistoryItem] {
-        read([DictationHistoryItem].self, fileName: SharedConstants.historyFileName) ?? []
+        historyLock.withLock {
+            read([DictationHistoryItem].self, fileName: SharedConstants.historyFileName) ?? []
+        }
     }
 
     @discardableResult
     public func writeHistory(_ items: [DictationHistoryItem]) -> Bool {
-        write(items, fileName: SharedConstants.historyFileName)
+        historyLock.withLock {
+            write(items, fileName: SharedConstants.historyFileName)
+        }
     }
 
     @discardableResult
@@ -256,13 +283,55 @@ public final class DictationBridge: @unchecked Sendable {
         _ item: DictationHistoryItem,
         maxCount: Int = SharedConstants.maxHistoryItems
     ) -> [DictationHistoryItem] {
-        var items = readHistory()
-        items.insert(item, at: 0)
-        if maxCount >= 0 && items.count > maxCount {
-            items = Array(items.prefix(maxCount))
+        historyLock.withLock {
+            var items = read([DictationHistoryItem].self, fileName: SharedConstants.historyFileName) ?? []
+            items.insert(item, at: 0)
+            if maxCount >= 0 && items.count > maxCount {
+                items = Array(items.prefix(maxCount))
+            }
+            _ = write(items, fileName: SharedConstants.historyFileName)
+            return items
         }
-        _ = writeHistory(items)
-        return items
+    }
+
+    // MARK: - Keyboard Heartbeat & Session Deduplication
+
+    private struct PersistedSessionID: Codable {
+        let sessionID: String
+        let updatedAt: Date
+    }
+
+    public func readKeyboardHeartbeat() -> KeyboardHeartbeat? {
+        read(KeyboardHeartbeat.self, fileName: SharedConstants.keyboardHeartbeatFileName)
+    }
+
+    @discardableResult
+    public func writeKeyboardHeartbeat(_ heartbeat: KeyboardHeartbeat) -> Bool {
+        write(heartbeat, fileName: SharedConstants.keyboardHeartbeatFileName)
+    }
+
+    public func readLastCommittedSessionID() -> String? {
+        if let persisted = read(
+            PersistedSessionID.self,
+            fileName: SharedConstants.lastCommittedSessionFileName,
+            defaultsKeyOverride: SharedConstants.lastCommittedSessionKey
+        ) {
+            return persisted.sessionID.isEmpty ? nil : persisted.sessionID
+        }
+        if let fallbackID = readKeyboardHeartbeat()?.lastCommittedSessionID, !fallbackID.isEmpty {
+            return fallbackID
+        }
+        return nil
+    }
+
+    @discardableResult
+    public func writeLastCommittedSessionID(_ sessionID: String) -> Bool {
+        let payload = PersistedSessionID(sessionID: sessionID, updatedAt: Date())
+        return write(
+            payload,
+            fileName: SharedConstants.lastCommittedSessionFileName,
+            defaultsKeyOverride: SharedConstants.lastCommittedSessionKey
+        )
     }
 
     // MARK: - Darwin Notifications
@@ -295,7 +364,11 @@ public final class DictationBridge: @unchecked Sendable {
 
     // MARK: - Generic Atomic Storage
 
-    private func read<T: Decodable>(_ type: T.Type, fileName: String) -> T? {
+    private func read<T: Decodable>(
+        _ type: T.Type,
+        fileName: String,
+        defaultsKeyOverride: String? = nil
+    ) -> T? {
         let data: Data
         if let url = fileURL(for: fileName) {
             guard fileManager.fileExists(atPath: url.path) else { return nil }
@@ -307,8 +380,9 @@ public final class DictationBridge: @unchecked Sendable {
             }
         } else {
             logUnavailableOnceIfNeeded()
+            let key = defaultsKeyOverride ?? defaultsKey(for: fileName)
             guard let fallbackDefaults,
-                  let fallbackData = fallbackDefaults.data(forKey: defaultsKey(for: fileName)) else {
+                  let fallbackData = fallbackDefaults.data(forKey: key) else {
                 return nil
             }
             data = fallbackData
@@ -322,7 +396,11 @@ public final class DictationBridge: @unchecked Sendable {
         }
     }
 
-    private func write<T: Encodable>(_ value: T, fileName: String) -> Bool {
+    private func write<T: Encodable>(
+        _ value: T,
+        fileName: String,
+        defaultsKeyOverride: String? = nil
+    ) -> Bool {
         let data: Data
         do {
             data = try Self.makeEncoder().encode(value)
@@ -351,7 +429,8 @@ public final class DictationBridge: @unchecked Sendable {
 
         logUnavailableOnceIfNeeded()
         guard let fallbackDefaults else { return false }
-        fallbackDefaults.set(data, forKey: defaultsKey(for: fileName))
+        let key = defaultsKeyOverride ?? defaultsKey(for: fileName)
+        fallbackDefaults.set(data, forKey: key)
         return true
     }
 

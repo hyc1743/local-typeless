@@ -126,7 +126,7 @@ public struct PromptPreset: Codable, Sendable, Equatable, Identifiable {
     public static let englishClean = PromptPreset(
         id: "en_clean",
         name: "English",
-        localizedSubtitle: "Clean fillers, repeats & numbers",
+        localizedSubtitle: "Fillers & numbers",
         prefixText: """
         Spoken text is cleaned up: self-corrections, fillers and repeats are removed, numbers become digits.
 
@@ -178,7 +178,7 @@ public struct PromptPreset: Codable, Sendable, Equatable, Identifiable {
     public static let bilingualClean = PromptPreset(
         id: "bilingual_clean",
         name: "中英",
-        localizedSubtitle: "Bilingual EN/ZH spoken cleanup",
+        localizedSubtitle: "中英混说整理",
         prefixText: """
         Spoken text is cleaned up in its original language: self-corrections, fillers and repeats are removed, numbers become digits.
 
@@ -221,7 +221,7 @@ public struct PromptPreset: Codable, Sendable, Equatable, Identifiable {
     public static let chineseClean = PromptPreset(
         id: "zh_clean",
         name: "中文",
-        localizedSubtitle: "去口头禅、去重复、改口更正、数字规范",
+        localizedSubtitle: "口语去冗余",
         prefixText: """
         把口语转写整理成自然流畅的书面句子：去除口头禅、重复词和改口前的错误内容，保留原意，数字转为阿拉伯数字。
 
@@ -261,7 +261,7 @@ public struct PromptPreset: Codable, Sendable, Equatable, Identifiable {
     public static let chineseConcise = PromptPreset(
         id: "zh_concise",
         name: "简洁",
-        localizedSubtitle: "书面精炼、去冗余表达",
+        localizedSubtitle: "精简书面语",
         prefixText: """
         把口语精简为干练清晰的书面表达：去掉寒暄废话、口头禅、重复和改口内容，保留关键信息与准确数字。
 
@@ -295,7 +295,7 @@ public struct PromptPreset: Codable, Sendable, Equatable, Identifiable {
     public static let off = PromptPreset(
         id: "off",
         name: "原文",
-        localizedSubtitle: "Skip cleanup (ASR only)",
+        localizedSubtitle: "保留原文",
         prefixText: "",
         isBuiltIn: true,
         enabled: false

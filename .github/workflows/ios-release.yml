@@ -12,11 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub Release tag to publish (e.g. v0.1.0). Leave empty for artifact only."
+        description: "Optional GitHub Release tag to publish (e.g. v0.1.1). Leave empty for artifact only."
         required: false
         type: string
       version:
-        description: "Optional MARKETING_VERSION override (defaults to tag without leading 'v', or 0.1.0)."
+        description: "Optional MARKETING_VERSION override (defaults to tag without leading 'v', or 0.1.1)."
         required: false
         type: string
       prerelease:
@@ -85,7 +85,7 @@ jobs:
           elif [ -n "$RELEASE_TAG" ]; then
             VERSION="${RELEASE_TAG#v}"
           else
-            VERSION="0.1.0"
+            VERSION="0.1.1"
           fi
 
           PRERELEASE="false"

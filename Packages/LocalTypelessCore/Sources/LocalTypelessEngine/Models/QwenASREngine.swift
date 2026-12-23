@@ -48,12 +48,16 @@ public struct ASRTranscriptionResult: Sendable, Equatable {
     public let tokenIDs: [Int]
     /// Full decoder output sequence including any auto-language `<asr_text>` prefix for exact draft reuse.
     public let fullTokenIDs: [Int]
+    /// Unfiltered decoder output token IDs captured before splitting or trimming.
+    public let rawOutputTokenIDs: [Int]
     public let alternatives: [[WordAlternative]]
     public let encoderMs: Int
+    public let decoderMs: Int
     public let totalMs: Int
     public let encoderCacheHits: Int
     public let reusedPromptRows: Int
     public let decoderCalls: Int
+    public let hadNonFiniteLogits: Bool
 
     public init(
         rawText: String,
@@ -61,22 +65,28 @@ public struct ASRTranscriptionResult: Sendable, Equatable {
         tokenIDs: [Int],
         fullTokenIDs: [Int]? = nil,
         alternatives: [[WordAlternative]],
-        encoderMs: Int,
+        encoderMs: Int = 0,
         totalMs: Int,
         encoderCacheHits: Int,
         reusedPromptRows: Int,
-        decoderCalls: Int
+        decoderCalls: Int,
+        rawOutputTokenIDs: [Int] = [],
+        hadNonFiniteLogits: Bool = false,
+        decoderMs: Int = 0
     ) {
         self.rawText = rawText
         self.detectedLanguage = detectedLanguage
         self.tokenIDs = tokenIDs
         self.fullTokenIDs = fullTokenIDs ?? tokenIDs
+        self.rawOutputTokenIDs = rawOutputTokenIDs
         self.alternatives = alternatives
         self.encoderMs = encoderMs
+        self.decoderMs = decoderMs
         self.totalMs = totalMs
         self.encoderCacheHits = encoderCacheHits
         self.reusedPromptRows = reusedPromptRows
         self.decoderCalls = decoderCalls
+        self.hadNonFiniteLogits = hadNonFiniteLogits
     }
 }
 
@@ -88,6 +98,35 @@ public struct ASRTokenCandidate: Sendable, Equatable {
     public init(tokenID: Int, probability: Float) {
         self.tokenID = tokenID
         self.probability = probability
+    }
+}
+
+/// Result of inspecting a single logit row across shards with NaN/Inf protection.
+public struct ASRLogitInspection: Sendable, Equatable {
+    public let argmaxID: Int?
+    public let confidence: Float
+    public let alternatives: [ASRTokenCandidate]
+    public let hadNonFinite: Bool
+    public let nonFiniteCount: Int
+    public let minFinite: Float?
+    public let maxFinite: Float?
+
+    public init(
+        argmaxID: Int?,
+        confidence: Float,
+        alternatives: [ASRTokenCandidate],
+        hadNonFinite: Bool,
+        nonFiniteCount: Int,
+        minFinite: Float?,
+        maxFinite: Float?
+    ) {
+        self.argmaxID = argmaxID
+        self.confidence = confidence
+        self.alternatives = alternatives
+        self.hadNonFinite = hadNonFinite
+        self.nonFiniteCount = nonFiniteCount
+        self.minFinite = minFinite
+        self.maxFinite = maxFinite
     }
 }
 
@@ -328,6 +367,134 @@ public final class QwenASREngine {
         return result
     }
 
+    /// Inspects sharded logit rows with finite-value guards and optional top-K softmax alternatives.
+    public static func inspectShards(
+        shards: [[Float]],
+        shardSize: Int = shardSize,
+        computeTopK: Bool = true,
+        topK: Int = defaultTopK,
+        minProb: Float = defaultMinAltProb,
+        confidenceThreshold: Float = defaultConfidenceThreshold
+    ) -> ASRLogitInspection {
+        guard !shards.isEmpty, (!computeTopK || topK > 0) else {
+            return ASRLogitInspection(
+                argmaxID: nil,
+                confidence: 0,
+                alternatives: [],
+                hadNonFinite: false,
+                nonFiniteCount: 0,
+                minFinite: nil,
+                maxFinite: nil
+            )
+        }
+        var shardMax = [Float](repeating: -.greatestFiniteMagnitude, count: shards.count)
+        var top: [(id: Int, logit: Float)] = []
+        if computeTopK {
+            top.reserveCapacity(topK + 1)
+        }
+
+        var foundFinite = false
+        var nonFiniteCount = 0
+        var minFinite: Float = .greatestFiniteMagnitude
+        var maxFinite: Float = -.greatestFiniteMagnitude
+        var bestID = 0
+        var bestVal: Float = -.greatestFiniteMagnitude
+
+        for (s, values) in shards.enumerated() {
+            let baseID = s * shardSize
+            var localMax: Float = -.greatestFiniteMagnitude
+            for (v, logit) in values.enumerated() {
+                guard logit.isFinite else {
+                    nonFiniteCount += 1
+                    continue
+                }
+                foundFinite = true
+                if logit < minFinite { minFinite = logit }
+                if logit > maxFinite { maxFinite = logit }
+                if logit > localMax { localMax = logit }
+                if logit > bestVal {
+                    bestVal = logit
+                    bestID = baseID + v
+                }
+                if computeTopK {
+                    insertTopK(&top, id: baseID + v, logit: logit, maxCount: topK)
+                }
+            }
+            shardMax[s] = localMax
+        }
+
+        guard foundFinite else {
+            return ASRLogitInspection(
+                argmaxID: nil,
+                confidence: 0,
+                alternatives: [],
+                hadNonFinite: nonFiniteCount > 0,
+                nonFiniteCount: nonFiniteCount,
+                minFinite: nil,
+                maxFinite: nil
+            )
+        }
+
+        guard computeTopK else {
+            return ASRLogitInspection(
+                argmaxID: bestID,
+                confidence: 0,
+                alternatives: [],
+                hadNonFinite: nonFiniteCount > 0,
+                nonFiniteCount: nonFiniteCount,
+                minFinite: minFinite,
+                maxFinite: maxFinite
+            )
+        }
+
+        guard let best = top.first else {
+            return ASRLogitInspection(
+                argmaxID: nil,
+                confidence: 0,
+                alternatives: [],
+                hadNonFinite: nonFiniteCount > 0,
+                nonFiniteCount: nonFiniteCount,
+                minFinite: minFinite,
+                maxFinite: maxFinite
+            )
+        }
+        let globalMax = best.logit
+        let cutoff = globalMax - 12.0
+        var sumExp: Double = 0
+        for (s, values) in shards.enumerated() where shardMax[s] >= cutoff {
+            for logit in values where logit.isFinite && logit >= cutoff {
+                sumExp += exp(Double(logit - globalMax))
+            }
+        }
+        let safeSum = max(sumExp, 1e-12)
+        let bestProb = Float(1.0 / safeSum)
+        if bestProb >= confidenceThreshold {
+            return ASRLogitInspection(
+                argmaxID: best.id,
+                confidence: bestProb,
+                alternatives: [],
+                hadNonFinite: nonFiniteCount > 0,
+                nonFiniteCount: nonFiniteCount,
+                minFinite: minFinite,
+                maxFinite: maxFinite
+            )
+        }
+        let candidates = top.compactMap { entry -> ASRTokenCandidate? in
+            let p = Float(exp(Double(entry.logit - globalMax)) / safeSum)
+            guard p >= minProb else { return nil }
+            return ASRTokenCandidate(tokenID: entry.id, probability: p)
+        }
+        return ASRLogitInspection(
+            argmaxID: best.id,
+            confidence: bestProb,
+            alternatives: candidates,
+            hadNonFinite: nonFiniteCount > 0,
+            nonFiniteCount: nonFiniteCount,
+            minFinite: minFinite,
+            maxFinite: maxFinite
+        )
+    }
+
     /// Computes argmax and optional top-K softmax alternatives from sharded logit rows.
     public static func topKFromShards(
         shards: [[Float]],
@@ -339,44 +506,15 @@ public final class QwenASREngine {
         guard !shards.isEmpty, topK > 0 else {
             return (0, 0, [])
         }
-        var shardMax = [Float](repeating: -.greatestFiniteMagnitude, count: shards.count)
-        var top: [(id: Int, logit: Float)] = []
-        top.reserveCapacity(topK + 1)
-
-        for (s, values) in shards.enumerated() {
-            let baseID = s * shardSize
-            var localMax: Float = -.greatestFiniteMagnitude
-            for (v, logit) in values.enumerated() {
-                if logit > localMax {
-                    localMax = logit
-                }
-                insertTopK(&top, id: baseID + v, logit: logit, maxCount: topK)
-            }
-            shardMax[s] = localMax
-        }
-
-        guard let best = top.first else {
-            return (0, 0, [])
-        }
-        let globalMax = best.logit
-        let cutoff = globalMax - 12.0
-        var sumExp: Double = 0
-        for (s, values) in shards.enumerated() where shardMax[s] >= cutoff {
-            for logit in values where logit >= cutoff {
-                sumExp += exp(Double(logit - globalMax))
-            }
-        }
-        let safeSum = max(sumExp, 1e-12)
-        let bestProb = Float(1.0 / safeSum)
-        if bestProb >= confidenceThreshold {
-            return (best.id, bestProb, [])
-        }
-        let candidates = top.compactMap { entry -> ASRTokenCandidate? in
-            let p = Float(exp(Double(entry.logit - globalMax)) / safeSum)
-            guard p >= minProb else { return nil }
-            return ASRTokenCandidate(tokenID: entry.id, probability: p)
-        }
-        return (best.id, bestProb, candidates)
+        let result = inspectShards(
+            shards: shards,
+            shardSize: shardSize,
+            computeTopK: true,
+            topK: topK,
+            minProb: minProb,
+            confidenceThreshold: confidenceThreshold
+        )
+        return (result.argmaxID ?? Self.endoftextID, result.confidence, result.alternatives)
     }
 
     private static func insertTopK(
@@ -385,6 +523,7 @@ public final class QwenASREngine {
         logit: Float,
         maxCount: Int
     ) {
+        guard logit.isFinite else { return }
         if top.count == maxCount, let tail = top.last, logit <= tail.logit {
             return
         }
@@ -415,7 +554,11 @@ public final class QwenASREngine {
     private var decCos: IOSurfaceBuffer?
     private var decSin: IOSurfaceBuffer?
     private var decMask: IOSurfaceBuffer?
+    private var decCosTargets: [IOSurfaceBuffer] = []
+    private var decSinTargets: [IOSurfaceBuffer] = []
+    private var decMaskTargets: [IOSurfaceBuffer] = []
     private var chunkOutputsY: [IOSurfaceBuffer] = []
+    private var chunkToNextCopy: [IOSurfaceBuffer?] = []
     private var needsCopyChunk3ToHeadV64 = false
     private var headV64X: IOSurfaceBuffer?
     private var headV64Logits: [IOSurfaceBuffer] = []
@@ -457,6 +600,19 @@ public final class QwenASREngine {
     /// Clears streaming encoder and prompt-prefix caches (call when starting a fresh utterance).
     public func resetStreamingCaches() {
         encoderCache.removeAll(keepingCapacity: false)
+        clearPromptPrefixCache()
+    }
+
+    internal var cachedPromptRowCount: Int {
+        prevPromptRows
+    }
+
+    internal func commitPromptPrefix(embeddings: [UInt16], rows: Int) {
+        prevPromptEmb = embeddings
+        prevPromptRows = rows
+    }
+
+    internal func clearPromptPrefixCache() {
         prevPromptEmb.removeAll(keepingCapacity: false)
         prevPromptRows = 0
     }
@@ -473,175 +629,245 @@ public final class QwenASREngine {
         }
         unload()
         ANEEnvironment.configureBondedCompileMode()
+        let loadStart = CFAbsoluteTimeGetCurrent()
+        DiagnosticsLog.shared.info("asr", "Loading Qwen3-ASR from \(modelDirectory.lastPathComponent)…")
 
-        let fm = FileManager.default
-        let encoderURL = modelDirectory.appendingPathComponent("e17m.mlmodelc", isDirectory: true)
-        let caiDir = modelDirectory.appendingPathComponent("cai_q4m", isDirectory: true)
-        let embedURL = modelDirectory.appendingPathComponent("embed.f16")
-        let headURL = caiDir.appendingPathComponent("head.aimodel", isDirectory: true)
+        do {
+            let fm = FileManager.default
+            let encoderURL = modelDirectory.appendingPathComponent("e17m.mlmodelc", isDirectory: true)
+            let caiDir = modelDirectory.appendingPathComponent("cai_q4m", isDirectory: true)
+            let embedURL = modelDirectory.appendingPathComponent("embed.f16")
+            let headURL = caiDir.appendingPathComponent("head.aimodel", isDirectory: true)
 
-        for required in [encoderURL, headURL, embedURL] {
-            guard fm.fileExists(atPath: required.path) else {
-                throw QwenASRError.missingArtifact(required.path)
+            for required in [encoderURL, headURL, embedURL] {
+                guard fm.fileExists(atPath: required.path) else {
+                    throw QwenASRError.missingArtifact(required.path)
+                }
             }
-        }
-        for c in 0..<Self.numChunks {
-            let chunkURL = caiDir.appendingPathComponent("chunk\(c).aimodel", isDirectory: true)
-            guard fm.fileExists(atPath: chunkURL.path) else {
-                throw QwenASRError.missingArtifact(chunkURL.path)
+            for c in 0..<Self.numChunks {
+                let chunkURL = caiDir.appendingPathComponent("chunk\(c).aimodel", isDirectory: true)
+                guard fm.fileExists(atPath: chunkURL.path) else {
+                    throw QwenASRError.missingArtifact(chunkURL.path)
+                }
             }
-        }
 
-        onStatus?("Loading ASR tokenizer & embeddings…")
-        let tok = try QwenBPETokenizer(modelDirectory: modelDirectory)
-        let emb = try MmapMatrix.openRawFloat16(
-            at: embedURL,
-            columns: Self.hiddenDim,
-            expectedRows: Self.vocabSize
-        )
+            onStatus?("Loading ASR tokenizer & embeddings…")
+            let tTok0 = CFAbsoluteTimeGetCurrent()
+            let tok = try QwenBPETokenizer(modelDirectory: modelDirectory)
+            let emb = try MmapMatrix.openRawFloat16(
+                at: embedURL,
+                columns: Self.hiddenDim,
+                expectedRows: Self.vocabSize
+            )
+            let tokMs = Int(((CFAbsoluteTimeGetCurrent() - tTok0) * 1000.0).rounded())
+            DiagnosticsLog.shared.info("asr", "Loaded tokenizer & embeddings in \(tokMs) ms.")
 
-        onStatus?("Loading ASR audio encoder…")
-        let mlConfig = MLModelConfiguration()
-        mlConfig.computeUnits = .cpuAndNeuralEngine
-        let encModel = try MLModel(contentsOf: encoderURL, configuration: mlConfig)
+            onStatus?("Loading ASR audio encoder…")
+            let tEnc0 = CFAbsoluteTimeGetCurrent()
+            let mlConfig = MLModelConfiguration()
+            mlConfig.computeUnits = .cpuAndNeuralEngine
+            let encModel = try MLModel(contentsOf: encoderURL, configuration: mlConfig)
+            let encLoadMs = Int(((CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0).rounded())
+            DiagnosticsLog.shared.info("asr", "Loaded e17m.mlmodelc in \(encLoadMs) ms.")
 
-        // Load chunks sequentially (1 at a time) to avoid spiking compilation memory.
-        var sessions: [CoreAISession] = []
-        sessions.reserveCapacity(Self.numChunks)
-        for c in 0..<Self.numChunks {
-            onStatus?("Compiling ASR decoder \(c + 1)/\(Self.numChunks)…")
-            let chunkURL = caiDir.appendingPathComponent("chunk\(c).aimodel", isDirectory: true)
-            let session = try await CoreAISession.loadModel(
-                at: chunkURL,
-                functions: ["p64"],
+            // Load chunks sequentially (1 at a time) to avoid spiking compilation memory.
+            var sessions: [CoreAISession] = []
+            sessions.reserveCapacity(Self.numChunks)
+            let tDecLoad0 = CFAbsoluteTimeGetCurrent()
+            for c in 0..<Self.numChunks {
+                onStatus?("Compiling ASR decoder \(c + 1)/\(Self.numChunks)…")
+                let chunkURL = caiDir.appendingPathComponent("chunk\(c).aimodel", isDirectory: true)
+                let session = try await CoreAISession.loadModel(
+                    at: chunkURL,
+                    functions: ["p64"],
+                    compute: .neuralEngine,
+                    clearCacheOnRetry: true
+                )
+                sessions.append(session)
+            }
+
+            onStatus?("Compiling ASR LM head…")
+            let headSess = try await CoreAISession.loadModel(
+                at: headURL,
+                functions: ["v1", "v64"],
                 compute: .neuralEngine,
                 clearCacheOnRetry: true
             )
-            sessions.append(session)
-        }
+            let decLoadMs = Int(((CFAbsoluteTimeGetCurrent() - tDecLoad0) * 1000.0).rounded())
+            DiagnosticsLog.shared.info("asr", "Compiled 4 decoder chunks + head in \(decLoadMs) ms.")
 
-        onStatus?("Compiling ASR LM head…")
-        let headSess = try await CoreAISession.loadModel(
-            at: headURL,
-            functions: ["v1", "v64"],
-            compute: .neuralEngine,
-            clearCacheOnRetry: true
-        )
+            let chunkFns = try sessions.map { try $0.function(named: "p64") }
+            let headV64Fn = try headSess.function(named: "v64")
+            let headV1Fn = try headSess.function(named: "v1")
 
-        let chunkFns = try sessions.map { try $0.function(named: "p64") }
-        let headV64Fn = try headSess.function(named: "v64")
-        let headV1Fn = try headSess.function(named: "v1")
+            // Allocate shared p64 input buffers from chunk 0 descriptors (splitting if another chunk differs in strides).
+            let xBuf = try chunkFns[0].makeInputBuffer(named: "x")
+            let cosBuf = try chunkFns[0].makeInputBuffer(named: "cos")
+            let sinBuf = try chunkFns[0].makeInputBuffer(named: "sin")
+            let maskBuf = try chunkFns[0].makeInputBuffer(named: "mask")
+            var cosTargets: [IOSurfaceBuffer] = [cosBuf]
+            var sinTargets: [IOSurfaceBuffer] = [sinBuf]
+            var maskTargets: [IOSurfaceBuffer] = [maskBuf]
 
-        // Allocate shared p64 input buffers from chunk 0 descriptors.
-        let xBuf = try chunkFns[0].makeInputBuffer(named: "x")
-        let cosBuf = try chunkFns[0].makeInputBuffer(named: "cos")
-        let sinBuf = try chunkFns[0].makeInputBuffer(named: "sin")
-        let maskBuf = try chunkFns[0].makeInputBuffer(named: "mask")
+            func resolveSharedInput(
+                name: String,
+                for chunkIndex: Int,
+                targets: inout [IOSurfaceBuffer]
+            ) throws -> IOSurfaceBuffer {
+                guard let spec = chunkFns[chunkIndex].inputs[name] else {
+                    throw QwenASRError.bufferLayoutMismatch("Missing chunk\(chunkIndex) input '\(name)' descriptor.")
+                }
+                if let existing = targets.first(where: { $0.matchesLayout(of: spec) }) {
+                    return existing
+                }
+                let primary = targets[0]
+                DiagnosticsLog.shared.warning(
+                    "asr",
+                    "chunk\(chunkIndex) '\(name)' layout differs from chunk0 — expects scalar=\(spec.scalarType.rawValue) shape=\(spec.shape) strides=\(spec.preferredStrides), primary scalar=\(primary.scalarType.rawValue) shape=\(primary.shape) strides=\(primary.strides); allocating separate buffer."
+                )
+                let dedicated = try chunkFns[chunkIndex].makeInputBuffer(named: name)
+                targets.append(dedicated)
+                return dedicated
+            }
 
-        // Allocate zero-copy chained intermediate Y buffers between chunks (and head.v64 if layout matches).
-        var yBuffers: [IOSurfaceBuffer] = []
-        yBuffers.reserveCapacity(Self.numChunks)
-        for c in 0..<(Self.numChunks - 1) {
-            let nextInput = try chunkFns[c + 1].makeInputBuffer(named: "x")
-            yBuffers.append(nextInput)
-        }
-        guard let chunk3YSpec = chunkFns[Self.numChunks - 1].outputs["y"],
-              let headV64XSpec = headV64Fn.inputs["x"] else {
-            throw QwenASRError.bufferLayoutMismatch("Missing chunk3 'y' or head.v64 'x' descriptor.")
-        }
-        let hV64X = try headV64Fn.makeInputBuffer(named: "x")
-        let copyChunk3ToHead = !hV64X.matchesLayout(of: chunk3YSpec)
-        let chunk3Y: IOSurfaceBuffer
-        if copyChunk3ToHead {
-            chunk3Y = try chunkFns[Self.numChunks - 1].makeOutputBuffer(named: "y")
-        } else {
-            chunk3Y = hV64X
-            _ = headV64XSpec
-        }
-        yBuffers.append(chunk3Y)
-
-        // Allocate host-owned KV caches and per-call KV output buffers.
-        var hist: [[[IOSurfaceBuffer]]] = []
-        var news: [[[IOSurfaceBuffer]]] = []
-        hist.reserveCapacity(Self.numChunks)
-        news.reserveCapacity(Self.numChunks)
-
-        var bindings: [CoreAIBinding] = []
-        bindings.reserveCapacity(Self.numChunks)
-
-        for c in 0..<Self.numChunks {
-            let fn = chunkFns[c]
-            let inX = c == 0 ? xBuf : yBuffers[c - 1]
-            let outY = yBuffers[c]
-
-            var ins: [String: IOSurfaceBuffer] = [
-                "x": inX,
-                "cos": cosBuf,
-                "sin": sinBuf,
-                "mask": maskBuf
-            ]
-            var outs: [String: IOSurfaceBuffer] = ["y": outY]
-
-            var cHist: [[IOSurfaceBuffer]] = [[], []]
-            var cNew: [[IOSurfaceBuffer]] = [[], []]
-
-            for (aIdx, prefix) in [(0, "k"), (1, "v")] {
-                for j in 0..<Self.layersPerChunk {
-                    let hBuf = try fn.makeInputBuffer(named: "\(prefix)\(j)")
-                    let nBuf = try fn.makeOutputBuffer(named: "\(prefix)n\(j)")
-                    ins["\(prefix)\(j)"] = hBuf
-                    outs["\(prefix)n\(j)"] = nBuf
-                    cHist[aIdx].append(hBuf)
-                    cNew[aIdx].append(nBuf)
+            // Allocate zero-copy chained intermediate Y buffers between chunks (copying if preferredStrides differ).
+            var yBuffers: [IOSurfaceBuffer] = []
+            var copyTargets = [IOSurfaceBuffer?](repeating: nil, count: Self.numChunks)
+            yBuffers.reserveCapacity(Self.numChunks)
+            for c in 0..<(Self.numChunks - 1) {
+                guard let outSpec = chunkFns[c].outputs["y"],
+                      let inSpec = chunkFns[c + 1].inputs["x"] else {
+                    throw QwenASRError.bufferLayoutMismatch("Missing chunk\(c) 'y' or chunk\(c + 1) 'x' descriptor.")
+                }
+                let nextInput = try chunkFns[c + 1].makeInputBuffer(named: "x")
+                if !nextInput.matchesLayout(of: outSpec) {
+                    DiagnosticsLog.shared.warning(
+                        "asr",
+                        "chunk\(c).y -> chunk\(c + 1).x layout mismatch — out=(\(outSpec.scalarType.rawValue), \(outSpec.shape), \(outSpec.preferredStrides)) in=(\(inSpec.scalarType.rawValue), \(inSpec.shape), \(inSpec.preferredStrides)); allocating separate surface and copying."
+                    )
+                    let outBuf = try chunkFns[c].makeOutputBuffer(named: "y")
+                    yBuffers.append(outBuf)
+                    copyTargets[c] = nextInput
+                } else {
+                    yBuffers.append(nextInput)
                 }
             }
-            hist.append(cHist)
-            news.append(cNew)
-            bindings.append(try fn.prepareBinding(inputs: ins, outputs: outs))
-        }
+            guard let chunk3YSpec = chunkFns[Self.numChunks - 1].outputs["y"],
+                  let headV64XSpec = headV64Fn.inputs["x"] else {
+                throw QwenASRError.bufferLayoutMismatch("Missing chunk3 'y' or head.v64 'x' descriptor.")
+            }
+            let hV64X = try headV64Fn.makeInputBuffer(named: "x")
+            let copyChunk3ToHead = !hV64X.matchesLayout(of: chunk3YSpec)
+            let chunk3Y: IOSurfaceBuffer
+            if copyChunk3ToHead {
+                DiagnosticsLog.shared.warning(
+                    "asr",
+                    "chunk3.y -> head.v64.x layout mismatch — out=(\(chunk3YSpec.scalarType.rawValue), \(chunk3YSpec.shape), \(chunk3YSpec.preferredStrides)) in=(\(headV64XSpec.scalarType.rawValue), \(headV64XSpec.shape), \(headV64XSpec.preferredStrides)); allocating separate surface and copying."
+                )
+                chunk3Y = try chunkFns[Self.numChunks - 1].makeOutputBuffer(named: "y")
+            } else {
+                chunk3Y = hV64X
+            }
+            yBuffers.append(chunk3Y)
 
-        // Head v64 & v1 buffers + bindings.
-        var v64Logits: [IOSurfaceBuffer] = []
-        var v64Outs: [String: IOSurfaceBuffer] = [:]
-        for p in 0..<Self.headParts {
-            let buf = try headV64Fn.makeOutputBuffer(named: "l\(p)")
-            v64Logits.append(buf)
-            v64Outs["l\(p)"] = buf
-        }
-        let v64Bind = try headV64Fn.prepareBinding(inputs: ["x": hV64X], outputs: v64Outs)
+            // Allocate host-owned KV caches and per-call KV output buffers.
+            var hist: [[[IOSurfaceBuffer]]] = []
+            var news: [[[IOSurfaceBuffer]]] = []
+            hist.reserveCapacity(Self.numChunks)
+            news.reserveCapacity(Self.numChunks)
 
-        let hV1X = try headV1Fn.makeInputBuffer(named: "x")
-        var v1Logits: [IOSurfaceBuffer] = []
-        var v1Outs: [String: IOSurfaceBuffer] = [:]
-        for p in 0..<Self.headParts {
-            let buf = try headV1Fn.makeOutputBuffer(named: "l\(p)")
-            v1Logits.append(buf)
-            v1Outs["l\(p)"] = buf
-        }
-        let v1Bind = try headV1Fn.prepareBinding(inputs: ["x": hV1X], outputs: v1Outs)
+            var bindings: [CoreAIBinding] = []
+            bindings.reserveCapacity(Self.numChunks)
 
-        self.tokenizer = tok
-        self.embedMatrix = emb
-        self.encoderModel = encModel
-        self.chunkSessions = sessions
-        self.headSession = headSess
-        self.decX = xBuf
-        self.decCos = cosBuf
-        self.decSin = sinBuf
-        self.decMask = maskBuf
-        self.chunkOutputsY = yBuffers
-        self.needsCopyChunk3ToHeadV64 = copyChunk3ToHead
-        self.headV64X = hV64X
-        self.headV64Logits = v64Logits
-        self.headV1X = hV1X
-        self.headV1Logits = v1Logits
-        self.kvHist = hist
-        self.kvNew = news
-        self.chunkBindings = bindings
-        self.headV64Binding = v64Bind
-        self.headV1Binding = v1Bind
-        self.loadedDirectory = modelDirectory
-        self.resetStreamingCaches()
+            for c in 0..<Self.numChunks {
+                let fn = chunkFns[c]
+                let inX = c == 0 ? xBuf : (copyTargets[c - 1] ?? yBuffers[c - 1])
+                let outY = yBuffers[c]
+                let chunkCos = try resolveSharedInput(name: "cos", for: c, targets: &cosTargets)
+                let chunkSin = try resolveSharedInput(name: "sin", for: c, targets: &sinTargets)
+                let chunkMask = try resolveSharedInput(name: "mask", for: c, targets: &maskTargets)
+
+                var ins: [String: IOSurfaceBuffer] = [
+                    "x": inX,
+                    "cos": chunkCos,
+                    "sin": chunkSin,
+                    "mask": chunkMask
+                ]
+                var outs: [String: IOSurfaceBuffer] = ["y": outY]
+
+                var cHist: [[IOSurfaceBuffer]] = [[], []]
+                var cNew: [[IOSurfaceBuffer]] = [[], []]
+
+                for (aIdx, prefix) in [(0, "k"), (1, "v")] {
+                    for j in 0..<Self.layersPerChunk {
+                        let hBuf = try fn.makeInputBuffer(named: "\(prefix)\(j)")
+                        let nBuf = try fn.makeOutputBuffer(named: "\(prefix)n\(j)")
+                        ins["\(prefix)\(j)"] = hBuf
+                        outs["\(prefix)n\(j)"] = nBuf
+                        cHist[aIdx].append(hBuf)
+                        cNew[aIdx].append(nBuf)
+                    }
+                }
+                hist.append(cHist)
+                news.append(cNew)
+                bindings.append(try fn.prepareBinding(inputs: ins, outputs: outs))
+            }
+
+            // Head v64 & v1 buffers + bindings.
+            var v64Logits: [IOSurfaceBuffer] = []
+            var v64Outs: [String: IOSurfaceBuffer] = [:]
+            for p in 0..<Self.headParts {
+                let buf = try headV64Fn.makeOutputBuffer(named: "l\(p)")
+                v64Logits.append(buf)
+                v64Outs["l\(p)"] = buf
+            }
+            let v64Bind = try headV64Fn.prepareBinding(inputs: ["x": hV64X], outputs: v64Outs)
+
+            let hV1X = try headV1Fn.makeInputBuffer(named: "x")
+            var v1Logits: [IOSurfaceBuffer] = []
+            var v1Outs: [String: IOSurfaceBuffer] = [:]
+            for p in 0..<Self.headParts {
+                let buf = try headV1Fn.makeOutputBuffer(named: "l\(p)")
+                v1Logits.append(buf)
+                v1Outs["l\(p)"] = buf
+            }
+            let v1Bind = try headV1Fn.prepareBinding(inputs: ["x": hV1X], outputs: v1Outs)
+
+            self.tokenizer = tok
+            self.embedMatrix = emb
+            self.encoderModel = encModel
+            self.chunkSessions = sessions
+            self.headSession = headSess
+            self.decX = xBuf
+            self.decCos = cosBuf
+            self.decSin = sinBuf
+            self.decMask = maskBuf
+            self.decCosTargets = cosTargets
+            self.decSinTargets = sinTargets
+            self.decMaskTargets = maskTargets
+            self.chunkOutputsY = yBuffers
+            self.chunkToNextCopy = copyTargets
+            self.needsCopyChunk3ToHeadV64 = copyChunk3ToHead
+            self.headV64X = hV64X
+            self.headV64Logits = v64Logits
+            self.headV1X = hV1X
+            self.headV1Logits = v1Logits
+            self.kvHist = hist
+            self.kvNew = news
+            self.chunkBindings = bindings
+            self.headV64Binding = v64Bind
+            self.headV1Binding = v1Bind
+            self.loadedDirectory = modelDirectory
+            self.resetStreamingCaches()
+
+            let totalLoadMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
+            DiagnosticsLog.shared.info("asr", "Qwen3-ASR ready in \(totalLoadMs) ms (copyChunk3=\(copyChunk3ToHead)).")
+        } catch {
+            let totalLoadMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
+            DiagnosticsLog.shared.error("asr", "Qwen3-ASR load failed after \(totalLoadMs) ms: \(error)")
+            unload()
+            throw error
+        }
         #else
         _ = modelDirectory
         _ = onStatus
@@ -664,7 +890,12 @@ public final class QwenASREngine {
         decCos = nil
         decSin = nil
         decMask = nil
+        decCosTargets.removeAll()
+        decSinTargets.removeAll()
+        decMaskTargets.removeAll()
         chunkOutputsY.removeAll()
+        chunkToNextCopy.removeAll()
+        needsCopyChunk3ToHeadV64 = false
         headV64X = nil
         headV64Logits.removeAll()
         headV1X = nil
@@ -697,14 +928,14 @@ public final class QwenASREngine {
               let emb = embedMatrix,
               let enc = encoderModel,
               let xBuf = decX,
-              let cosBuf = decCos,
-              let sinBuf = decSin,
-              let maskBuf = decMask,
               let lastY = chunkOutputsY.last,
               let hV1X = headV1X,
               let hV1Bind = headV1Binding,
               let hV64Bind = headV64Binding,
-              let hV64X = headV64X else {
+              let hV64X = headV64X,
+              !decCosTargets.isEmpty,
+              !decSinTargets.isEmpty,
+              !decMaskTargets.isEmpty else {
             throw QwenASRError.notLoaded
         }
 
@@ -712,6 +943,7 @@ public final class QwenASREngine {
         // Clip safely to maxSafeAudioSeconds + small margin? Allow caller's samples up to KV limit check below.
         let windows = melExtractor.computeWindowed(samples: samples, windowFrames: MelSpectrogram.defaultWindowFrames)
         guard !windows.isEmpty else {
+            DiagnosticsLog.shared.warning("asr", "No mel windows computed for \(samples.count) samples.")
             return ASRTranscriptionResult(
                 rawText: "",
                 detectedLanguage: "",
@@ -797,130 +1029,170 @@ public final class QwenASREngine {
             currentRows: promptLen,
             rowWidth: Self.hiddenDim
         )
-        prevPromptEmb = promptEmb
-        prevPromptRows = promptLen
 
-        // Prefill blocks of 64 starting from reuseStart.
         var calls = 0
         var lastCount = 0
         var pos = reuseStart
-        while pos < promptLen {
-            let n = min(Self.stepWidth, promptLen - pos)
-            try fillDecoderInputs(
-                xBuf: xBuf,
-                cosBuf: cosBuf,
-                sinBuf: sinBuf,
-                maskBuf: maskBuf,
-                embFlat: promptEmb,
-                rowOffset: pos,
-                rowCount: n,
-                startPosition: pos
-            )
-            for bind in chunkBindings {
-                try await bind.run()
-            }
-            copyKVNewToHistory(start: pos, count: n)
-            lastCount = n
-            calls += 1
-            pos += n
-        }
-
-        // Run head.v1 on the final prefill hidden row (lastY[0, :, 0, lastCount - 1]).
-        copyLastRowToHeadV1(source: lastY, rowIndex: lastCount - 1, destination: hV1X)
-        try await hV1Bind.run()
-
-        let audioSeconds = Double(samples.count) / Double(Self.sampleRate)
-        let limit = Self.tokenBudget(
-            maxTokens: maxTokens,
-            audioSeconds: audioSeconds,
-            promptLength: promptLen
-        )
-
-        // Inspect first emitted token.
-        var firstInspect = inspectLogits(
-            shards: headV1Logits,
-            timeIndex: 0,
-            computeTopK: includeAlternatives
-        )
-        var nxt = firstInspect.argmaxID
+        var hadNonFiniteLogits = false
+        var nonFiniteWarningCount = 0
+        var firstEmittedToken = Self.endoftextID
         var outTokens: [Int] = []
         var tokenAltRecords: [[ASRTokenCandidate]] = []
+        let tDec0 = CFAbsoluteTimeGetCurrent()
+        let tDec1: CFAbsoluteTime
 
-        let draftTokens: [Int]
-        if !draftTokenIDs.isEmpty {
-            draftTokens = draftTokenIDs
-        } else if !draft.isEmpty {
-            draftTokens = tok.encode(draft, parseAddedTokens: false)
-        } else {
-            draftTokens = []
+        func recordInspection(_ inspect: ASRLogitInspection, stage: String) -> Int? {
+            if inspect.hadNonFinite {
+                hadNonFiniteLogits = true
+                if nonFiniteWarningCount < 3 || inspect.argmaxID == nil {
+                    nonFiniteWarningCount += 1
+                    let minStr = inspect.minFinite.map { String(format: "%.3f", $0) } ?? "nil"
+                    let maxStr = inspect.maxFinite.map { String(format: "%.3f", $0) } ?? "nil"
+                    DiagnosticsLog.shared.warning(
+                        "asr",
+                        "Non-finite logits at \(stage): count=\(inspect.nonFiniteCount) min=\(minStr) max=\(maxStr) allNonFinite=\(inspect.argmaxID == nil)"
+                    )
+                }
+            }
+            return inspect.argmaxID
         }
-        var stillMatchingDraft = !draftTokens.isEmpty
 
-        while !Self.eosTokenIDs.contains(nxt) && outTokens.count < limit {
-            outTokens.append(nxt)
-            tokenAltRecords.append(firstInspect.candidates)
-            let k = outTokens.count
-            let startPos = promptLen + k - 1
-            if startPos >= Self.kvCapacity {
-                break
+        do {
+            // Prefill blocks of 64 starting from reuseStart.
+            while pos < promptLen {
+                let n = min(Self.stepWidth, promptLen - pos)
+                try fillDecoderInputs(
+                    xBuf: xBuf,
+                    cosTargets: decCosTargets,
+                    sinTargets: decSinTargets,
+                    maskTargets: decMaskTargets,
+                    embFlat: promptEmb,
+                    rowOffset: pos,
+                    rowCount: n,
+                    startPosition: pos
+                )
+                for (cIdx, bind) in chunkBindings.enumerated() {
+                    try await bind.run()
+                    if let copyDst = chunkToNextCopy[cIdx] {
+                        try copyChunkYToHeadV64(source: chunkOutputsY[cIdx], destination: copyDst, validRows: n)
+                    }
+                }
+                copyKVNewToHistory(start: pos, count: n)
+                lastCount = n
+                calls += 1
+                pos += n
             }
 
-            stillMatchingDraft = stillMatchingDraft && k <= draftTokens.count && draftTokens[k - 1] == nxt
-            let propEnd = min(draftTokens.count, k + Self.stepWidth - 1, limit)
-            let prop: [Int] = (stillMatchingDraft && propEnd > k) ? Array(draftTokens[k..<propEnd]) : []
+            // Only commit prefix cache AFTER all prefill chunks succeed and update kvHist.
+            commitPromptPrefix(embeddings: promptEmb, rows: promptLen)
 
-            let batchIDs = [nxt] + prop
-            var batchEmb = [UInt16](repeating: 0, count: batchIDs.count * Self.hiddenDim)
-            try batchEmb.withUnsafeMutableBufferPointer { dst in
-                guard let base = dst.baseAddress else { return }
-                try emb.copyRowsUInt16(indices: batchIDs, into: base)
-            }
+            // Run head.v1 on the final prefill hidden row (lastY[0, :, 0, lastCount - 1]).
+            copyLastRowToHeadV1(source: lastY, rowIndex: lastCount - 1, destination: hV1X)
+            try await hV1Bind.run()
 
-            try fillDecoderInputs(
-                xBuf: xBuf,
-                cosBuf: cosBuf,
-                sinBuf: sinBuf,
-                maskBuf: maskBuf,
-                embFlat: batchEmb,
-                rowOffset: 0,
-                rowCount: batchIDs.count,
-                startPosition: startPos
+            let audioSeconds = Double(samples.count) / Double(Self.sampleRate)
+            let limit = Self.tokenBudget(
+                maxTokens: maxTokens,
+                audioSeconds: audioSeconds,
+                promptLength: promptLen
             )
-            for bind in chunkBindings {
-                try await bind.run()
-            }
-            if needsCopyChunk3ToHeadV64 {
-                try copyChunkYToHeadV64(source: lastY, destination: hV64X, validRows: batchIDs.count)
-            }
-            try await hV64Bind.run()
-            copyKVNewToHistory(start: startPos, count: batchIDs.count)
-            calls += 1
 
-            var acceptedIdx = 0
-            firstInspect = inspectLogits(
-                shards: headV64Logits,
+            // Inspect first emitted token.
+            var firstInspect = inspectLogits(
+                shards: headV1Logits,
                 timeIndex: 0,
                 computeTopK: includeAlternatives
             )
-            nxt = firstInspect.argmaxID
+            var nxt = recordInspection(firstInspect, stage: "head.v1") ?? Self.endoftextID
+            firstEmittedToken = nxt
 
-            while acceptedIdx < prop.count &&
-                    nxt == prop[acceptedIdx] &&
-                    !Self.eosTokenIDs.contains(nxt) &&
-                    outTokens.count < limit {
+            let draftTokens: [Int]
+            if !draftTokenIDs.isEmpty {
+                draftTokens = draftTokenIDs
+            } else if !draft.isEmpty {
+                draftTokens = tok.encode(draft, parseAddedTokens: false)
+            } else {
+                draftTokens = []
+            }
+            var stillMatchingDraft = !draftTokens.isEmpty
+
+            while !Self.eosTokenIDs.contains(nxt) && outTokens.count < limit {
                 outTokens.append(nxt)
-                tokenAltRecords.append(firstInspect.candidates)
-                acceptedIdx += 1
+                tokenAltRecords.append(firstInspect.alternatives)
+                let k = outTokens.count
+                let startPos = promptLen + k - 1
+                if startPos >= Self.kvCapacity {
+                    break
+                }
+
+                stillMatchingDraft = stillMatchingDraft && k <= draftTokens.count && draftTokens[k - 1] == nxt
+                let propEnd = min(draftTokens.count, k + Self.stepWidth - 1, limit)
+                let prop: [Int] = (stillMatchingDraft && propEnd > k) ? Array(draftTokens[k..<propEnd]) : []
+
+                let batchIDs = [nxt] + prop
+                var batchEmb = [UInt16](repeating: 0, count: batchIDs.count * Self.hiddenDim)
+                try batchEmb.withUnsafeMutableBufferPointer { dst in
+                    guard let base = dst.baseAddress else { return }
+                    try emb.copyRowsUInt16(indices: batchIDs, into: base)
+                }
+
+                try fillDecoderInputs(
+                    xBuf: xBuf,
+                    cosTargets: decCosTargets,
+                    sinTargets: decSinTargets,
+                    maskTargets: decMaskTargets,
+                    embFlat: batchEmb,
+                    rowOffset: 0,
+                    rowCount: batchIDs.count,
+                    startPosition: startPos
+                )
+                for (cIdx, bind) in chunkBindings.enumerated() {
+                    try await bind.run()
+                    if let copyDst = chunkToNextCopy[cIdx] {
+                        try copyChunkYToHeadV64(source: chunkOutputsY[cIdx], destination: copyDst, validRows: batchIDs.count)
+                    }
+                }
+                if needsCopyChunk3ToHeadV64 {
+                    try copyChunkYToHeadV64(source: lastY, destination: hV64X, validRows: batchIDs.count)
+                }
+                try await hV64Bind.run()
+                copyKVNewToHistory(start: startPos, count: batchIDs.count)
+                calls += 1
+
+                var acceptedIdx = 0
                 firstInspect = inspectLogits(
                     shards: headV64Logits,
-                    timeIndex: acceptedIdx,
+                    timeIndex: 0,
                     computeTopK: includeAlternatives
                 )
-                nxt = firstInspect.argmaxID
+                nxt = recordInspection(firstInspect, stage: "head.v64[0]") ?? Self.endoftextID
+
+                while acceptedIdx < prop.count &&
+                        nxt == prop[acceptedIdx] &&
+                        !Self.eosTokenIDs.contains(nxt) &&
+                        outTokens.count < limit {
+                    outTokens.append(nxt)
+                    tokenAltRecords.append(firstInspect.alternatives)
+                    acceptedIdx += 1
+                    firstInspect = inspectLogits(
+                        shards: headV64Logits,
+                        timeIndex: acceptedIdx,
+                        computeTopK: includeAlternatives
+                    )
+                    nxt = recordInspection(firstInspect, stage: "head.v64[\(acceptedIdx)]") ?? Self.endoftextID
+                }
+                if !prop.isEmpty && acceptedIdx < prop.count {
+                    stillMatchingDraft = false
+                }
             }
-            if !prop.isEmpty && acceptedIdx < prop.count {
-                stillMatchingDraft = false
-            }
+            tDec1 = CFAbsoluteTimeGetCurrent()
+        } catch {
+            clearPromptPrefixCache()
+            DiagnosticsLog.shared.error(
+                "asr",
+                "Decode failed (pos=\(pos)/\(promptLen), reuseStart=\(reuseStart), calls=\(calls)): \(error); cleared KV prefix cache."
+            )
+            throw error
         }
 
         // Split auto-language header from transcript tokens.
@@ -963,17 +1235,28 @@ public final class QwenASREngine {
         }
 
         let t2 = CFAbsoluteTimeGetCurrent()
+        let encoderMs = Int(((t1 - t0) * 1000.0).rounded())
+        let decoderMs = Int(((tDec1 - tDec0) * 1000.0).rounded())
+        let totalMs = Int(((t2 - t0) * 1000.0).rounded())
+        let tokenPreview = outTokens.prefix(16).map(String.init).joined(separator: ",")
+        DiagnosticsLog.shared.info(
+            "asr",
+            "lang=\(detectedLanguage.isEmpty ? "none" : detectedLanguage) outTokens=\(outTokens.count) firstTok=\(firstEmittedToken) [\(tokenPreview)] rawChars=\(transcript.count) encMs=\(encoderMs) decMs=\(decoderMs) totalMs=\(totalMs) calls=\(calls) encHits=\(encHits) reused=\(reuseStart) nonFinite=\(hadNonFiniteLogits)"
+        )
         return ASRTranscriptionResult(
             rawText: transcript,
             detectedLanguage: detectedLanguage,
             tokenIDs: transcriptTokens,
             fullTokenIDs: outTokens,
             alternatives: alternatives,
-            encoderMs: Int(((t1 - t0) * 1000.0).rounded()),
-            totalMs: Int(((t2 - t0) * 1000.0).rounded()),
+            encoderMs: encoderMs,
+            totalMs: totalMs,
             encoderCacheHits: encHits,
             reusedPromptRows: reuseStart,
-            decoderCalls: calls
+            decoderCalls: calls,
+            rawOutputTokenIDs: outTokens,
+            hadNonFiniteLogits: hadNonFiniteLogits,
+            decoderMs: decoderMs
         )
         #else
         _ = samples
@@ -1074,9 +1357,9 @@ public final class QwenASREngine {
 
     private func fillDecoderInputs(
         xBuf: IOSurfaceBuffer,
-        cosBuf: IOSurfaceBuffer,
-        sinBuf: IOSurfaceBuffer,
-        maskBuf: IOSurfaceBuffer,
+        cosTargets: [IOSurfaceBuffer],
+        sinTargets: [IOSurfaceBuffer],
+        maskTargets: [IOSurfaceBuffer],
         embFlat: [UInt16],
         rowOffset: Int,
         rowCount n: Int,
@@ -1107,12 +1390,18 @@ public final class QwenASREngine {
 
         // cos / sin: (64, 128)
         let (cosBits, sinBits) = Self.buildRoPETables(start: start)
-        writeMatrix2D(cosBits, rows: Self.stepWidth, cols: Self.headDim, into: cosBuf)
-        writeMatrix2D(sinBits, rows: Self.stepWidth, cols: Self.headDim, into: sinBuf)
+        for cosBuf in cosTargets {
+            writeMatrix2D(cosBits, rows: Self.stepWidth, cols: Self.headDim, into: cosBuf)
+        }
+        for sinBuf in sinTargets {
+            writeMatrix2D(sinBits, rows: Self.stepWidth, cols: Self.headDim, into: sinBuf)
+        }
 
         // mask: (64, 576)
         let maskBits = Self.buildCausalMask(start: start)
-        writeMatrix2D(maskBits, rows: Self.stepWidth, cols: Self.kvCapacity + Self.stepWidth, into: maskBuf)
+        for maskBuf in maskTargets {
+            writeMatrix2D(maskBits, rows: Self.stepWidth, cols: Self.kvCapacity + Self.stepWidth, into: maskBuf)
+        }
     }
 
     private func writeMatrix2D(_ src: [UInt16], rows: Int, cols: Int, into buf: IOSurfaceBuffer) {
@@ -1237,10 +1526,14 @@ public final class QwenASREngine {
         topK: Int = defaultTopK,
         minProb: Float = defaultMinAltProb,
         confidenceThreshold: Float = defaultConfidenceThreshold
-    ) -> (argmaxID: Int, candidates: [ASRTokenCandidate]) {
+    ) -> ASRLogitInspection {
         if !computeTopK {
             var bestID = 0
             var bestVal: Float = -.greatestFiniteMagnitude
+            var foundFinite = false
+            var nonFiniteCount = 0
+            var minFinite: Float = .greatestFiniteMagnitude
+            var maxFinite: Float = -.greatestFiniteMagnitude
             for (s, buf) in shards.enumerated() {
                 let sV = buf.strides[1]
                 let sT = buf.strides[3]
@@ -1251,6 +1544,13 @@ public final class QwenASREngine {
                     guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
                     for v in 0..<count {
                         let val = Float16Codec.decode(ptr[v * sV + tOff])
+                        guard val.isFinite else {
+                            nonFiniteCount += 1
+                            continue
+                        }
+                        foundFinite = true
+                        if val < minFinite { minFinite = val }
+                        if val > maxFinite { maxFinite = val }
                         if val > bestVal {
                             bestVal = val
                             bestID = baseID + v
@@ -1258,13 +1558,25 @@ public final class QwenASREngine {
                     }
                 }
             }
-            return (bestID, [])
+            return ASRLogitInspection(
+                argmaxID: foundFinite ? bestID : nil,
+                confidence: 0,
+                alternatives: [],
+                hadNonFinite: nonFiniteCount > 0,
+                nonFiniteCount: nonFiniteCount,
+                minFinite: foundFinite ? minFinite : nil,
+                maxFinite: foundFinite ? maxFinite : nil
+            )
         }
 
-        // Pass 1: find shard maxima & global top-K candidates.
+        // Pass 1: find shard maxima & global top-K candidates, ignoring non-finite logits.
         var shardMax = [Float](repeating: -.greatestFiniteMagnitude, count: shards.count)
         var top: [(id: Int, logit: Float)] = []
         top.reserveCapacity(topK + 1)
+        var foundFinite = false
+        var nonFiniteCount = 0
+        var minFinite: Float = .greatestFiniteMagnitude
+        var maxFinite: Float = -.greatestFiniteMagnitude
 
         for (s, buf) in shards.enumerated() {
             let sV = buf.strides[1]
@@ -1277,6 +1589,13 @@ public final class QwenASREngine {
                 guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
                 for v in 0..<count {
                     let val = Float16Codec.decode(ptr[v * sV + tOff])
+                    guard val.isFinite else {
+                        nonFiniteCount += 1
+                        continue
+                    }
+                    foundFinite = true
+                    if val < minFinite { minFinite = val }
+                    if val > maxFinite { maxFinite = val }
                     if val > localMax {
                         localMax = val
                     }
@@ -1286,8 +1605,16 @@ public final class QwenASREngine {
             shardMax[s] = localMax
         }
 
-        guard let best = top.first else {
-            return (0, [])
+        guard foundFinite, let best = top.first else {
+            return ASRLogitInspection(
+                argmaxID: nil,
+                confidence: 0,
+                alternatives: [],
+                hadNonFinite: nonFiniteCount > 0,
+                nonFiniteCount: nonFiniteCount,
+                minFinite: foundFinite ? minFinite : nil,
+                maxFinite: foundFinite ? maxFinite : nil
+            )
         }
         let gMax = best.logit
         let cutoff = gMax - 12.0
@@ -1301,7 +1628,7 @@ public final class QwenASREngine {
                 guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
                 for v in 0..<count {
                     let val = Float16Codec.decode(ptr[v * sV + tOff])
-                    if val >= cutoff {
+                    if val.isFinite && val >= cutoff {
                         sumExp += exp(Double(val - gMax))
                     }
                 }
@@ -1310,14 +1637,30 @@ public final class QwenASREngine {
         let safeSum = max(sumExp, 1e-12)
         let bestProb = Float(1.0 / safeSum)
         guard bestProb < confidenceThreshold else {
-            return (best.id, [])
+            return ASRLogitInspection(
+                argmaxID: best.id,
+                confidence: bestProb,
+                alternatives: [],
+                hadNonFinite: nonFiniteCount > 0,
+                nonFiniteCount: nonFiniteCount,
+                minFinite: minFinite,
+                maxFinite: maxFinite
+            )
         }
         let candidates = top.compactMap { entry -> ASRTokenCandidate? in
             let p = Float(exp(Double(entry.logit - gMax)) / safeSum)
             guard p >= minProb else { return nil }
             return ASRTokenCandidate(tokenID: entry.id, probability: p)
         }
-        return (best.id, candidates)
+        return ASRLogitInspection(
+            argmaxID: best.id,
+            confidence: bestProb,
+            alternatives: candidates,
+            hadNonFinite: nonFiniteCount > 0,
+            nonFiniteCount: nonFiniteCount,
+            minFinite: minFinite,
+            maxFinite: maxFinite
+        )
     }
     #endif
 }

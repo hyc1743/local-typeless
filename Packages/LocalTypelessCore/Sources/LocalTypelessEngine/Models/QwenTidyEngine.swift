@@ -18,6 +18,7 @@ public enum QwenTidyError: Error, LocalizedError, Sendable {
     case invalidManifest(String)
     case bufferLayoutMismatch(String)
     case contextOverflow(promptTokens: Int, capacity: Int)
+    case nonFiniteLogits(String)
 
     public var errorDescription: String? {
         switch self {
@@ -33,6 +34,8 @@ public enum QwenTidyError: Error, LocalizedError, Sendable {
             return "Tidy tensor layout mismatch: \(detail)."
         case .contextOverflow(let promptTokens, let capacity):
             return "Tidy prompt length (\(promptTokens)) exceeds KV cache capacity (\(capacity))."
+        case .nonFiniteLogits(let detail):
+            return "Tidy produced non-finite logits: \(detail)"
         }
     }
 }
@@ -297,28 +300,87 @@ public final class QwenTidyEngine {
         return []
     }
 
+    /// Returns `true` when the tokenized full prompt begins with the exact cached prefix token IDs.
+    public static func prefixSeamMatches(promptIDs: [Int], headIDs: [Int]) -> Bool {
+        !headIDs.isEmpty &&
+            promptIDs.count >= headIDs.count &&
+            Array(promptIDs.prefix(headIDs.count)) == headIDs
+    }
+
+    /// Checked 8-part LM head argmax using per-partition maxima `pmRow`, guarding against NaN/Inf.
+    public static func checkedFastArgmaxFromPartMax(
+        pmRow: [Float],
+        logitsRow: [Float],
+        partWidth: Int = partWidth
+    ) throws -> Int {
+        guard !pmRow.isEmpty, !logitsRow.isEmpty, partWidth > 0 else {
+            throw QwenTidyError.nonFiniteLogits("Empty partition maxima or logits row.")
+        }
+        var bestPart: Int?
+        var bestPartMax: Float = -.greatestFiniteMagnitude
+        var nonFinitePM = 0
+        for p in 0..<pmRow.count {
+            let val = pmRow[p]
+            guard val.isFinite else {
+                nonFinitePM += 1
+                continue
+            }
+            if val > bestPartMax {
+                bestPartMax = val
+                bestPart = p
+            }
+        }
+        if nonFinitePM > 0 {
+            DiagnosticsLog.shared.warning("tidy", "Non-finite pm entries (\(nonFinitePM)/\(pmRow.count)) in argmax.")
+        }
+        guard let chosenPart = bestPart else {
+            let detail = "All \(pmRow.count) partition maxima are non-finite."
+            DiagnosticsLog.shared.warning("tidy", detail)
+            throw QwenTidyError.nonFiniteLogits(detail)
+        }
+        let start = min(chosenPart * partWidth, max(0, logitsRow.count - 1))
+        let end = min(logitsRow.count, start + partWidth)
+        var bestIdx: Int?
+        var bestVal: Float = -.greatestFiniteMagnitude
+        var nonFiniteLogits = 0
+        for v in start..<end {
+            let val = logitsRow[v]
+            guard val.isFinite else {
+                nonFiniteLogits += 1
+                continue
+            }
+            if val > bestVal {
+                bestVal = val
+                bestIdx = v
+            }
+        }
+        if nonFiniteLogits > 0 {
+            DiagnosticsLog.shared.warning(
+                "tidy",
+                "Non-finite logits (\(nonFiniteLogits)/\(end - start)) in partition \(chosenPart)."
+            )
+        }
+        guard let chosenIdx = bestIdx else {
+            let detail = "All logits in partition \(chosenPart) [\(start)..<\(end)] are non-finite."
+            DiagnosticsLog.shared.warning("tidy", detail)
+            throw QwenTidyError.nonFiniteLogits(detail)
+        }
+        return chosenIdx
+    }
+
     /// Fast 8-part LM head argmax using per-partition maxima `pmRow`.
+    /// Falls back to `eosTokenID` (never token `0`) if inputs are empty or all non-finite.
     public static func fastArgmaxFromPartMax(
         pmRow: [Float],
         logitsRow: [Float],
         partWidth: Int = partWidth
     ) -> Int {
-        guard !pmRow.isEmpty, !logitsRow.isEmpty, partWidth > 0 else { return 0 }
-        var bestPart = 0
-        var bestPartMax = pmRow[0]
-        for p in 1..<pmRow.count where pmRow[p] > bestPartMax {
-            bestPartMax = pmRow[p]
-            bestPart = p
+        do {
+            return try checkedFastArgmaxFromPartMax(pmRow: pmRow, logitsRow: logitsRow, partWidth: partWidth)
+        } catch {
+            DiagnosticsLog.shared.warning("tidy", "fastArgmaxFromPartMax fallback to EOS: \(error)")
+            return Self.eosTokenID
         }
-        let start = min(bestPart * partWidth, max(0, logitsRow.count - 1))
-        let end = min(logitsRow.count, start + partWidth)
-        var bestIdx = start
-        var bestVal = logitsRow[start]
-        for v in (start + 1)..<end where logitsRow[v] > bestVal {
-            bestVal = logitsRow[v]
-            bestIdx = v
-        }
-        return bestIdx
     }
 
     /// Detects degenerate repetition loops on partial/live utterances without flagging natural repeats.
@@ -431,7 +493,10 @@ public final class QwenTidyEngine {
         let tsel: IOSurfaceBuffer
         let cmask: IOSurfaceBuffer
         let clast: IOSurfaceBuffer
+        let maskTargets: [IOSurfaceBuffer]
         let chunkBindings: [CoreAIBinding]
+        let chunkOutputsY: [IOSurfaceBuffer]
+        let chunkToNextCopy: [IOSurfaceBuffer?]
         let headBinding: CoreAIBinding
         let lastChunkY: IOSurfaceBuffer
         let headInputX: IOSurfaceBuffer
@@ -452,7 +517,10 @@ public final class QwenTidyEngine {
         let sin: IOSurfaceBuffer
         let valid: IOSurfaceBuffer
         let selOut: IOSurfaceBuffer
+        let maskTargets: [IOSurfaceBuffer]
         let chunkBindings: [CoreAIBinding]
+        let chunkOutputsY: [IOSurfaceBuffer]
+        let chunkToNextCopy: [IOSurfaceBuffer?]
         let lastChunkY: IOSurfaceBuffer
         let convNew: [[Int: IOSurfaceBuffer]]
         let recOut: [[Int: IOSurfaceBuffer]]
@@ -463,6 +531,7 @@ public final class QwenTidyEngine {
     private var chunkSessions: [CoreAISession] = []
     private var headSession: CoreAISession?
     private var maskBuffer: IOSurfaceBuffer?
+    private var maskTargets: [IOSurfaceBuffer] = []
     private var kvBuffers: [[Int: (k: IOSurfaceBuffer, v: IOSurfaceBuffer)]] = []
     private var convBuffers: [[Int: IOSurfaceBuffer]] = []
     private var recBuffers: [[Int: IOSurfaceBuffer]] = []
@@ -473,6 +542,31 @@ public final class QwenTidyEngine {
     private var headOnlyLogits: IOSurfaceBuffer?
     private var headOnlyPM: IOSurfaceBuffer?
     #endif
+
+    internal var hasCachedPrefix: Bool {
+        cachedPrefix != nil
+    }
+
+    internal func seedPrefixCacheForTesting(presetID: String, headIDs: [Int]) {
+        cachedPrefix = PrefixSnapshot(
+            presetID: presetID,
+            headIDs: headIDs,
+            pos: headIDs.count,
+            lastArg: 0,
+            recData: [],
+            convData: []
+        )
+    }
+
+    internal func invalidatePrefixCacheAndReset() {
+        cachedPrefix = nil
+        #if canImport(CoreAI) && canImport(IOSurface)
+        resetState()
+        #else
+        currentPos = 0
+        lastArg = 0
+        #endif
+    }
 
     public var isLoaded: Bool {
         #if canImport(CoreAI) && canImport(IOSurface)
@@ -507,168 +601,416 @@ public final class QwenTidyEngine {
         }
         unload()
         ANEEnvironment.configureBondedCompileMode()
+        let loadStart = CFAbsoluteTimeGetCurrent()
+        DiagnosticsLog.shared.info("tidy", "Loading Qwen3.5-0.8B Tidy from \(modelDirectory.lastPathComponent)…")
 
-        let fm = FileManager.default
-        let buildDir = modelDirectory.appendingPathComponent("lut4_c3p", isDirectory: true)
-        let embedURL = modelDirectory.appendingPathComponent("embed_tokens_fp16.npy")
-        guard fm.fileExists(atPath: embedURL.path) else {
-            throw QwenTidyError.missingArtifact(embedURL.path)
-        }
-
-        let manifestURL = buildDir.appendingPathComponent("manifest.json")
-        let headFile: String
-        let layouts: [ChunkLayout]
-        if fm.fileExists(atPath: manifestURL.path) {
-            let data = try Data(contentsOf: manifestURL)
-            let manifest = try JSONDecoder().decode(Lut4Manifest.self, from: data)
-            guard !manifest.chunks.isEmpty else {
-                throw QwenTidyError.invalidManifest("No chunk entries found.")
+        do {
+            let fm = FileManager.default
+            let buildDir = modelDirectory.appendingPathComponent("lut4_c3p", isDirectory: true)
+            let embedURL = modelDirectory.appendingPathComponent("embed_tokens_fp16.npy")
+            guard fm.fileExists(atPath: embedURL.path) else {
+                throw QwenTidyError.missingArtifact(embedURL.path)
             }
-            headFile = manifest.head
-            layouts = manifest.chunks.map {
-                ChunkLayout(file: $0.file, attLayers: $0.att_j, gdnLayers: $0.gdn_j)
+
+            let manifestURL = buildDir.appendingPathComponent("manifest.json")
+            let headFile: String
+            let layouts: [ChunkLayout]
+            if fm.fileExists(atPath: manifestURL.path) {
+                let data = try Data(contentsOf: manifestURL)
+                let manifest = try JSONDecoder().decode(Lut4Manifest.self, from: data)
+                guard !manifest.chunks.isEmpty else {
+                    throw QwenTidyError.invalidManifest("No chunk entries found.")
+                }
+                headFile = manifest.head
+                layouts = manifest.chunks.map {
+                    ChunkLayout(file: $0.file, attLayers: $0.att_j, gdnLayers: $0.gdn_j)
+                }
+            } else {
+                headFile = "head.aimodel"
+                layouts = [
+                    ChunkLayout(file: "chunk_L00-07.aimodel", attLayers: Self.defaultAttLayers, gdnLayers: Self.defaultGDNLayers),
+                    ChunkLayout(file: "chunk_L08-15.aimodel", attLayers: Self.defaultAttLayers, gdnLayers: Self.defaultGDNLayers),
+                    ChunkLayout(file: "chunk_L16-23.aimodel", attLayers: Self.defaultAttLayers, gdnLayers: Self.defaultGDNLayers)
+                ]
             }
-        } else {
-            headFile = "head.aimodel"
-            layouts = [
-                ChunkLayout(file: "chunk_L00-07.aimodel", attLayers: Self.defaultAttLayers, gdnLayers: Self.defaultGDNLayers),
-                ChunkLayout(file: "chunk_L08-15.aimodel", attLayers: Self.defaultAttLayers, gdnLayers: Self.defaultGDNLayers),
-                ChunkLayout(file: "chunk_L16-23.aimodel", attLayers: Self.defaultAttLayers, gdnLayers: Self.defaultGDNLayers)
-            ]
-        }
 
-        let headURL = buildDir.appendingPathComponent(headFile, isDirectory: true)
-        guard fm.fileExists(atPath: headURL.path) else {
-            throw QwenTidyError.missingArtifact(headURL.path)
-        }
-        for layout in layouts {
-            let url = buildDir.appendingPathComponent(layout.file, isDirectory: true)
-            guard fm.fileExists(atPath: url.path) else {
-                throw QwenTidyError.missingArtifact(url.path)
+            let headURL = buildDir.appendingPathComponent(headFile, isDirectory: true)
+            guard fm.fileExists(atPath: headURL.path) else {
+                throw QwenTidyError.missingArtifact(headURL.path)
             }
-        }
+            for layout in layouts {
+                let url = buildDir.appendingPathComponent(layout.file, isDirectory: true)
+                guard fm.fileExists(atPath: url.path) else {
+                    throw QwenTidyError.missingArtifact(url.path)
+                }
+            }
 
-        onStatus?("Loading Tidy tokenizer & embeddings…")
-        let tok = try QwenBPETokenizer(modelDirectory: modelDirectory)
-        let emb = try MmapMatrix.openNumPyFloat16(
-            at: embedURL,
-            expectedColumns: Self.hiddenDim,
-            expectedRows: Self.vocabSize
-        )
+            onStatus?("Loading Tidy tokenizer & embeddings…")
+            let tTok0 = CFAbsoluteTimeGetCurrent()
+            let tok = try QwenBPETokenizer(modelDirectory: modelDirectory)
+            let emb = try MmapMatrix.openNumPyFloat16(
+                at: embedURL,
+                expectedColumns: Self.hiddenDim,
+                expectedRows: Self.vocabSize
+            )
+            let tokMs = Int(((CFAbsoluteTimeGetCurrent() - tTok0) * 1000.0).rounded())
+            DiagnosticsLog.shared.info("tidy", "Loaded tokenizer & embeddings in \(tokMs) ms.")
 
-        // Load chunks sequentially, loading ONLY t2, t8, p64 (never t1/t12/t16/t24/t32!).
-        var sessions: [CoreAISession] = []
-        sessions.reserveCapacity(layouts.count)
-        for (idx, layout) in layouts.enumerated() {
-            onStatus?("Compiling Tidy chunk \(idx + 1)/\(layouts.count)…")
-            let url = buildDir.appendingPathComponent(layout.file, isDirectory: true)
-            let session = try await CoreAISession.loadModel(
-                at: url,
-                functions: ["t2", "t8", "p64"],
+            // Load chunks sequentially, loading ONLY t2, t8, p64 (never t1/t12/t16/t24/t32!).
+            var sessions: [CoreAISession] = []
+            sessions.reserveCapacity(layouts.count)
+            let tCompile0 = CFAbsoluteTimeGetCurrent()
+            for (idx, layout) in layouts.enumerated() {
+                onStatus?("Compiling Tidy chunk \(idx + 1)/\(layouts.count)…")
+                let url = buildDir.appendingPathComponent(layout.file, isDirectory: true)
+                let session = try await CoreAISession.loadModel(
+                    at: url,
+                    functions: ["t2", "t8", "p64"],
+                    compute: .neuralEngine,
+                    clearCacheOnRetry: true
+                )
+                sessions.append(session)
+            }
+
+            onStatus?("Compiling Tidy LM head…")
+            let headSess = try await CoreAISession.loadModel(
+                at: headURL,
+                functions: ["t2", "t8"],
                 compute: .neuralEngine,
                 clearCacheOnRetry: true
             )
-            sessions.append(session)
-        }
+            let compileMs = Int(((CFAbsoluteTimeGetCurrent() - tCompile0) * 1000.0).rounded())
+            DiagnosticsLog.shared.info("tidy", "Compiled \(layouts.count) Tidy chunks + head in \(compileMs) ms.")
 
-        onStatus?("Compiling Tidy LM head…")
-        let headSess = try await CoreAISession.loadModel(
-            at: headURL,
-            functions: ["t2", "t8"],
-            compute: .neuralEngine,
-            clearCacheOnRetry: true
-        )
+            // Allocate shared state buffers once from t2 descriptors and validate every entry matches layout.
+            let baseChunkFns = try sessions.map { try $0.function(named: "t2") }
+            let maskBuf = try baseChunkFns[0].makeInputBuffer(named: "mask")
+            var allMaskTargets: [IOSurfaceBuffer] = [maskBuf]
 
-        // Allocate shared state buffers once from t2 descriptors.
-        let baseChunkFns = try sessions.map { try $0.function(named: "t2") }
-        let maskBuf = try baseChunkFns[0].makeInputBuffer(named: "mask")
-
-        var kvBufs: [[Int: (k: IOSurfaceBuffer, v: IOSurfaceBuffer)]] = []
-        var convBufs: [[Int: IOSurfaceBuffer]] = []
-        var recBufs: [[Int: IOSurfaceBuffer]] = []
-        for (i, layout) in layouts.enumerated() {
-            let fn = baseChunkFns[i]
-            var cKV: [Int: (k: IOSurfaceBuffer, v: IOSurfaceBuffer)] = [:]
-            for j in layout.attLayers {
-                let k = try fn.makeInputBuffer(named: "k\(j)")
-                let v = try fn.makeInputBuffer(named: "v\(j)")
-                cKV[j] = (k: k, v: v)
+            func resolveMaskBuffer(for fn: CoreAIFunction, entryName: String, chunkIndex: Int) throws -> IOSurfaceBuffer {
+                guard let spec = fn.inputs["mask"] else {
+                    throw QwenTidyError.bufferLayoutMismatch("\(entryName) chunk\(chunkIndex) missing 'mask' descriptor.")
+                }
+                if let existing = allMaskTargets.first(where: { $0.matchesLayout(of: spec) }) {
+                    return existing
+                }
+                DiagnosticsLog.shared.warning(
+                    "tidy",
+                    "\(entryName) chunk\(chunkIndex) 'mask' layout differs — expects scalar=\(spec.scalarType.rawValue) shape=\(spec.shape) strides=\(spec.preferredStrides), base strides=\(maskBuf.strides); allocating separate mask buffer."
+                )
+                let dedicated = try fn.makeInputBuffer(named: "mask")
+                allMaskTargets.append(dedicated)
+                return dedicated
             }
-            var cConv: [Int: IOSurfaceBuffer] = [:]
-            var cRec: [Int: IOSurfaceBuffer] = [:]
-            for j in layout.gdnLayers {
-                cConv[j] = try fn.makeInputBuffer(named: "conv\(j)")
-                cRec[j] = try fn.makeInputBuffer(named: "rec\(j)")
+
+            func validateSharedStateBuffer(
+                _ buffer: IOSurfaceBuffer,
+                for fn: CoreAIFunction,
+                inputName: String,
+                entryName: String,
+                chunkIndex: Int
+            ) throws {
+                guard let spec = fn.inputs[inputName] else {
+                    throw QwenTidyError.bufferLayoutMismatch("\(entryName) chunk\(chunkIndex) missing '\(inputName)' descriptor.")
+                }
+                if let mismatch = spec.layoutMismatchDescription(
+                    context: "\(entryName) chunk\(chunkIndex) shared state '\(inputName)' (allocated from t2)",
+                    scalarType: buffer.scalarType,
+                    shape: buffer.shape,
+                    strides: buffer.strides
+                ) {
+                    DiagnosticsLog.shared.error("tidy", mismatch)
+                    throw QwenTidyError.bufferLayoutMismatch(mismatch)
+                }
             }
-            kvBufs.append(cKV)
-            convBufs.append(cConv)
-            recBufs.append(cRec)
-        }
 
-        // Build t2 and t8 tree entries.
-        var builtTrees: [Int: TreeEntry] = [:]
-        for T in [2, 8] {
-            let fnName = "t\(T)"
-            let cFns = try sessions.map { try $0.function(named: fnName) }
-            let hFn = try headSess.function(named: fnName)
-
-            let xBuf = try cFns[0].makeInputBuffer(named: "x")
-            let cosBuf = try cFns[0].makeInputBuffer(named: "cos")
-            let sinBuf = try cFns[0].makeInputBuffer(named: "sin")
-            let ancBuf = try cFns[0].makeInputBuffer(named: "anc")
-            let tselBuf = try cFns[0].makeInputBuffer(named: "tsel")
-            let cmaskBuf = try cFns[0].makeInputBuffer(named: "cmask")
-            let clastBuf = try cFns[0].makeInputBuffer(named: "clast")
-
-            var yChain: [IOSurfaceBuffer] = []
-            for i in 0..<(layouts.count - 1) {
-                yChain.append(try cFns[i + 1].makeInputBuffer(named: "x"))
-            }
-            let hX = try hFn.makeInputBuffer(named: "x")
-            guard let lastYSpec = cFns[layouts.count - 1].outputs["y"] else {
-                throw QwenTidyError.bufferLayoutMismatch("Missing output 'y' on final chunk \(fnName).")
-            }
-            let needsCopy = !hX.matchesLayout(of: lastYSpec)
-            let lastY = needsCopy ? try cFns[layouts.count - 1].makeOutputBuffer(named: "y") : hX
-            yChain.append(lastY)
-
-            var cBindings: [CoreAIBinding] = []
-            var rowsMaps: [[Int: IOSurfaceBuffer]] = []
-            var recOutMaps: [[Int: IOSurfaceBuffer]] = []
-            var kNewMaps: [[Int: IOSurfaceBuffer]] = []
-            var vNewMaps: [[Int: IOSurfaceBuffer]] = []
-
+            var kvBufs: [[Int: (k: IOSurfaceBuffer, v: IOSurfaceBuffer)]] = []
+            var convBufs: [[Int: IOSurfaceBuffer]] = []
+            var recBufs: [[Int: IOSurfaceBuffer]] = []
             for (i, layout) in layouts.enumerated() {
-                let fn = cFns[i]
+                let fn = baseChunkFns[i]
+                var cKV: [Int: (k: IOSurfaceBuffer, v: IOSurfaceBuffer)] = [:]
+                for j in layout.attLayers {
+                    let k = try fn.makeInputBuffer(named: "k\(j)")
+                    let v = try fn.makeInputBuffer(named: "v\(j)")
+                    cKV[j] = (k: k, v: v)
+                }
+                var cConv: [Int: IOSurfaceBuffer] = [:]
+                var cRec: [Int: IOSurfaceBuffer] = [:]
+                for j in layout.gdnLayers {
+                    cConv[j] = try fn.makeInputBuffer(named: "conv\(j)")
+                    cRec[j] = try fn.makeInputBuffer(named: "rec\(j)")
+                }
+                kvBufs.append(cKV)
+                convBufs.append(cConv)
+                recBufs.append(cRec)
+            }
+
+            // Build t2 and t8 tree entries.
+            var builtTrees: [Int: TreeEntry] = [:]
+            for T in [2, 8] {
+                let fnName = "t\(T)"
+                let cFns = try sessions.map { try $0.function(named: fnName) }
+                let hFn = try headSess.function(named: fnName)
+
+                let xBuf = try cFns[0].makeInputBuffer(named: "x")
+                let cosBuf = try cFns[0].makeInputBuffer(named: "cos")
+                let sinBuf = try cFns[0].makeInputBuffer(named: "sin")
+                let ancBuf = try cFns[0].makeInputBuffer(named: "anc")
+                let tselBuf = try cFns[0].makeInputBuffer(named: "tsel")
+                let cmaskBuf = try cFns[0].makeInputBuffer(named: "cmask")
+                let clastBuf = try cFns[0].makeInputBuffer(named: "clast")
+
+                var yChain: [IOSurfaceBuffer] = []
+                var copyTargets = [IOSurfaceBuffer?](repeating: nil, count: layouts.count)
+                for i in 0..<(layouts.count - 1) {
+                    guard let outSpec = cFns[i].outputs["y"],
+                          let inSpec = cFns[i + 1].inputs["x"] else {
+                        throw QwenTidyError.bufferLayoutMismatch("\(fnName) missing chunk\(i) 'y' or chunk\(i + 1) 'x' descriptor.")
+                    }
+                    let nextInput = try cFns[i + 1].makeInputBuffer(named: "x")
+                    if !nextInput.matchesLayout(of: outSpec) {
+                        DiagnosticsLog.shared.warning(
+                            "tidy",
+                            "\(fnName) chunk\(i).y -> chunk\(i + 1).x layout mismatch — out=(\(outSpec.scalarType.rawValue), \(outSpec.shape), \(outSpec.preferredStrides)) in=(\(inSpec.scalarType.rawValue), \(inSpec.shape), \(inSpec.preferredStrides)); allocating separate surface and copying."
+                        )
+                        yChain.append(try cFns[i].makeOutputBuffer(named: "y"))
+                        copyTargets[i] = nextInput
+                    } else {
+                        yChain.append(nextInput)
+                    }
+                }
+                let hX = try hFn.makeInputBuffer(named: "x")
+                guard let lastYSpec = cFns[layouts.count - 1].outputs["y"],
+                      let hXSpec = hFn.inputs["x"] else {
+                    throw QwenTidyError.bufferLayoutMismatch("Missing output 'y' or head 'x' on final chunk \(fnName).")
+                }
+                let needsCopy = !hX.matchesLayout(of: lastYSpec)
+                if needsCopy {
+                    DiagnosticsLog.shared.warning(
+                        "tidy",
+                        "\(fnName) lastChunk.y -> head.x layout mismatch — out=(\(lastYSpec.scalarType.rawValue), \(lastYSpec.shape), \(lastYSpec.preferredStrides)) in=(\(hXSpec.scalarType.rawValue), \(hXSpec.shape), \(hXSpec.preferredStrides)); allocating separate surface and copying."
+                    )
+                }
+                let lastY = needsCopy ? try cFns[layouts.count - 1].makeOutputBuffer(named: "y") : hX
+                yChain.append(lastY)
+
+                var cBindings: [CoreAIBinding] = []
+                var entryMasks: [IOSurfaceBuffer] = []
+                var rowsMaps: [[Int: IOSurfaceBuffer]] = []
+                var recOutMaps: [[Int: IOSurfaceBuffer]] = []
+                var kNewMaps: [[Int: IOSurfaceBuffer]] = []
+                var vNewMaps: [[Int: IOSurfaceBuffer]] = []
+
+                for (i, layout) in layouts.enumerated() {
+                    let fn = cFns[i]
+                    let entryMask = try resolveMaskBuffer(for: fn, entryName: fnName, chunkIndex: i)
+                    if !entryMasks.contains(where: { ObjectIdentifier($0) == ObjectIdentifier(entryMask) }) {
+                        entryMasks.append(entryMask)
+                    }
+                    // Validate shared control inputs against chunk 0 buffers when i > 0.
+                    if i > 0 {
+                        for (name, buf) in [("cos", cosBuf), ("sin", sinBuf), ("anc", ancBuf), ("tsel", tselBuf), ("cmask", cmaskBuf), ("clast", clastBuf)] {
+                            guard let spec = fn.inputs[name] else {
+                                throw QwenTidyError.bufferLayoutMismatch("\(fnName) chunk\(i) missing input '\(name)'.")
+                            }
+                            if let mismatch = spec.layoutMismatchDescription(
+                                context: "\(fnName) chunk\(i) shared input '\(name)'",
+                                scalarType: buf.scalarType,
+                                shape: buf.shape,
+                                strides: buf.strides
+                            ) {
+                                DiagnosticsLog.shared.error("tidy", mismatch)
+                                throw QwenTidyError.bufferLayoutMismatch(mismatch)
+                            }
+                        }
+                    }
+
+                    var ins: [String: IOSurfaceBuffer] = [
+                        "x": i == 0 ? xBuf : (copyTargets[i - 1] ?? yChain[i - 1]),
+                        "mask": entryMask,
+                        "cos": cosBuf,
+                        "sin": sinBuf,
+                        "anc": ancBuf,
+                        "tsel": tselBuf,
+                        "cmask": cmaskBuf,
+                        "clast": clastBuf
+                    ]
+                    var outs: [String: IOSurfaceBuffer] = ["y": yChain[i]]
+                    var rMap: [Int: IOSurfaceBuffer] = [:]
+                    var roMap: [Int: IOSurfaceBuffer] = [:]
+                    var knMap: [Int: IOSurfaceBuffer] = [:]
+                    var vnMap: [Int: IOSurfaceBuffer] = [:]
+
+                    for j in layout.gdnLayers {
+                        guard let convBuf = convBufs[i][j], let recBuf = recBufs[i][j] else {
+                            throw QwenTidyError.bufferLayoutMismatch("\(fnName) chunk\(i) missing GDN state buffers for layer \(j).")
+                        }
+                        try validateSharedStateBuffer(convBuf, for: fn, inputName: "conv\(j)", entryName: fnName, chunkIndex: i)
+                        try validateSharedStateBuffer(recBuf, for: fn, inputName: "rec\(j)", entryName: fnName, chunkIndex: i)
+                        ins["conv\(j)"] = convBuf
+                        ins["rec\(j)"] = recBuf
+                        let rows = try fn.makeOutputBuffer(named: "rows\(j)")
+                        let ro = try fn.makeOutputBuffer(named: "rec_out\(j)")
+                        outs["rows\(j)"] = rows
+                        outs["rec_out\(j)"] = ro
+                        rMap[j] = rows
+                        roMap[j] = ro
+                    }
+                    for j in layout.attLayers {
+                        guard let kvPair = kvBufs[i][j] else {
+                            throw QwenTidyError.bufferLayoutMismatch("\(fnName) chunk\(i) missing KV state buffers for layer \(j).")
+                        }
+                        try validateSharedStateBuffer(kvPair.k, for: fn, inputName: "k\(j)", entryName: fnName, chunkIndex: i)
+                        try validateSharedStateBuffer(kvPair.v, for: fn, inputName: "v\(j)", entryName: fnName, chunkIndex: i)
+                        ins["k\(j)"] = kvPair.k
+                        ins["v\(j)"] = kvPair.v
+                        let kn = try fn.makeOutputBuffer(named: "k\(j)_new")
+                        let vn = try fn.makeOutputBuffer(named: "v\(j)_new")
+                        outs["k\(j)_new"] = kn
+                        outs["v\(j)_new"] = vn
+                        knMap[j] = kn
+                        vnMap[j] = vn
+                    }
+
+                    cBindings.append(try fn.prepareBinding(inputs: ins, outputs: outs))
+                    rowsMaps.append(rMap)
+                    recOutMaps.append(roMap)
+                    kNewMaps.append(knMap)
+                    vNewMaps.append(vnMap)
+                }
+
+                let logitsBuf = try hFn.makeOutputBuffer(named: "logits")
+                let pmBuf = try hFn.makeOutputBuffer(named: "pm")
+                let psBuf = try hFn.makeOutputBuffer(named: "ps")
+                let hBind = try hFn.prepareBinding(
+                    inputs: ["x": hX],
+                    outputs: ["logits": logitsBuf, "pm": pmBuf, "ps": psBuf]
+                )
+
+                builtTrees[T] = TreeEntry(
+                    width: T,
+                    x: xBuf,
+                    cos: cosBuf,
+                    sin: sinBuf,
+                    anc: ancBuf,
+                    tsel: tselBuf,
+                    cmask: cmaskBuf,
+                    clast: clastBuf,
+                    maskTargets: entryMasks,
+                    chunkBindings: cBindings,
+                    chunkOutputsY: yChain,
+                    chunkToNextCopy: copyTargets,
+                    headBinding: hBind,
+                    lastChunkY: lastY,
+                    headInputX: hX,
+                    needsCopyChunkToHead: needsCopy,
+                    rowsOut: rowsMaps,
+                    recOut: recOutMaps,
+                    kNew: kNewMaps,
+                    vNew: vNewMaps,
+                    logits: logitsBuf,
+                    pm: pmBuf,
+                    ps: psBuf
+                )
+            }
+
+            // Build p64 prefill entry.
+            let pFns = try sessions.map { try $0.function(named: "p64") }
+            let pX = try pFns[0].makeInputBuffer(named: "x")
+            let pCos = try pFns[0].makeInputBuffer(named: "cos")
+            let pSin = try pFns[0].makeInputBuffer(named: "sin")
+            let pValid = try pFns[0].makeInputBuffer(named: "valid")
+            let pSelOut = try pFns[0].makeInputBuffer(named: "sel_out")
+
+            var pYChain: [IOSurfaceBuffer] = []
+            var pCopyTargets = [IOSurfaceBuffer?](repeating: nil, count: layouts.count)
+            for i in 0..<(layouts.count - 1) {
+                guard let outSpec = pFns[i].outputs["y"],
+                      let inSpec = pFns[i + 1].inputs["x"] else {
+                    throw QwenTidyError.bufferLayoutMismatch("p64 missing chunk\(i) 'y' or chunk\(i + 1) 'x' descriptor.")
+                }
+                let nextInput = try pFns[i + 1].makeInputBuffer(named: "x")
+                if !nextInput.matchesLayout(of: outSpec) {
+                    DiagnosticsLog.shared.warning(
+                        "tidy",
+                        "p64 chunk\(i).y -> chunk\(i + 1).x layout mismatch — out=(\(outSpec.scalarType.rawValue), \(outSpec.shape), \(outSpec.preferredStrides)) in=(\(inSpec.scalarType.rawValue), \(inSpec.shape), \(inSpec.preferredStrides)); allocating separate surface and copying."
+                    )
+                    pYChain.append(try pFns[i].makeOutputBuffer(named: "y"))
+                    pCopyTargets[i] = nextInput
+                } else {
+                    pYChain.append(nextInput)
+                }
+            }
+            let pLastY = try pFns[layouts.count - 1].makeOutputBuffer(named: "y")
+            pYChain.append(pLastY)
+
+            var pBindings: [CoreAIBinding] = []
+            var pMaskTargets: [IOSurfaceBuffer] = []
+            var pConvNew: [[Int: IOSurfaceBuffer]] = []
+            var pRecOut: [[Int: IOSurfaceBuffer]] = []
+            var pKNew: [[Int: IOSurfaceBuffer]] = []
+            var pVNew: [[Int: IOSurfaceBuffer]] = []
+            for (i, layout) in layouts.enumerated() {
+                let fn = pFns[i]
+                let entryMask = try resolveMaskBuffer(for: fn, entryName: "p64", chunkIndex: i)
+                if !pMaskTargets.contains(where: { ObjectIdentifier($0) == ObjectIdentifier(entryMask) }) {
+                    pMaskTargets.append(entryMask)
+                }
+                if i > 0 {
+                    for (name, buf) in [("cos", pCos), ("sin", pSin), ("valid", pValid), ("sel_out", pSelOut)] {
+                        guard let spec = fn.inputs[name] else {
+                            throw QwenTidyError.bufferLayoutMismatch("p64 chunk\(i) missing input '\(name)'.")
+                        }
+                        if let mismatch = spec.layoutMismatchDescription(
+                            context: "p64 chunk\(i) shared input '\(name)'",
+                            scalarType: buf.scalarType,
+                            shape: buf.shape,
+                            strides: buf.strides
+                        ) {
+                            DiagnosticsLog.shared.error("tidy", mismatch)
+                            throw QwenTidyError.bufferLayoutMismatch(mismatch)
+                        }
+                    }
+                }
+
                 var ins: [String: IOSurfaceBuffer] = [
-                    "x": i == 0 ? xBuf : yChain[i - 1],
-                    "mask": maskBuf,
-                    "cos": cosBuf,
-                    "sin": sinBuf,
-                    "anc": ancBuf,
-                    "tsel": tselBuf,
-                    "cmask": cmaskBuf,
-                    "clast": clastBuf
+                    "x": i == 0 ? pX : (pCopyTargets[i - 1] ?? pYChain[i - 1]),
+                    "mask": entryMask,
+                    "cos": pCos,
+                    "sin": pSin,
+                    "valid": pValid,
+                    "sel_out": pSelOut
                 ]
-                var outs: [String: IOSurfaceBuffer] = ["y": yChain[i]]
-                var rMap: [Int: IOSurfaceBuffer] = [:]
+                var outs: [String: IOSurfaceBuffer] = ["y": pYChain[i]]
+                var cnMap: [Int: IOSurfaceBuffer] = [:]
                 var roMap: [Int: IOSurfaceBuffer] = [:]
                 var knMap: [Int: IOSurfaceBuffer] = [:]
                 var vnMap: [Int: IOSurfaceBuffer] = [:]
 
                 for j in layout.gdnLayers {
-                    ins["conv\(j)"] = convBufs[i][j]
-                    ins["rec\(j)"] = recBufs[i][j]
-                    let rows = try fn.makeOutputBuffer(named: "rows\(j)")
+                    guard let convBuf = convBufs[i][j], let recBuf = recBufs[i][j] else {
+                        throw QwenTidyError.bufferLayoutMismatch("p64 chunk\(i) missing GDN state buffers for layer \(j).")
+                    }
+                    try validateSharedStateBuffer(convBuf, for: fn, inputName: "conv\(j)", entryName: "p64", chunkIndex: i)
+                    try validateSharedStateBuffer(recBuf, for: fn, inputName: "rec\(j)", entryName: "p64", chunkIndex: i)
+                    ins["conv\(j)"] = convBuf
+                    ins["rec\(j)"] = recBuf
+                    let cn = try fn.makeOutputBuffer(named: "conv_new\(j)")
                     let ro = try fn.makeOutputBuffer(named: "rec_out\(j)")
-                    outs["rows\(j)"] = rows
+                    outs["conv_new\(j)"] = cn
                     outs["rec_out\(j)"] = ro
-                    rMap[j] = rows
+                    cnMap[j] = cn
                     roMap[j] = ro
                 }
                 for j in layout.attLayers {
-                    ins["k\(j)"] = kvBufs[i][j]?.k
-                    ins["v\(j)"] = kvBufs[i][j]?.v
+                    guard let kvPair = kvBufs[i][j] else {
+                        throw QwenTidyError.bufferLayoutMismatch("p64 chunk\(i) missing KV state buffers for layer \(j).")
+                    }
+                    try validateSharedStateBuffer(kvPair.k, for: fn, inputName: "k\(j)", entryName: "p64", chunkIndex: i)
+                    try validateSharedStateBuffer(kvPair.v, for: fn, inputName: "v\(j)", entryName: "p64", chunkIndex: i)
+                    ins["k\(j)"] = kvPair.k
+                    ins["v\(j)"] = kvPair.v
                     let kn = try fn.makeOutputBuffer(named: "k\(j)_new")
                     let vn = try fn.makeOutputBuffer(named: "v\(j)_new")
                     outs["k\(j)_new"] = kn
@@ -677,158 +1019,75 @@ public final class QwenTidyEngine {
                     vnMap[j] = vn
                 }
 
-                cBindings.append(try fn.prepareBinding(inputs: ins, outputs: outs))
-                rowsMaps.append(rMap)
-                recOutMaps.append(roMap)
-                kNewMaps.append(knMap)
-                vNewMaps.append(vnMap)
+                pBindings.append(try fn.prepareBinding(inputs: ins, outputs: outs))
+                pConvNew.append(cnMap)
+                pRecOut.append(roMap)
+                pKNew.append(knMap)
+                pVNew.append(vnMap)
             }
 
-            let logitsBuf = try hFn.makeOutputBuffer(named: "logits")
-            let pmBuf = try hFn.makeOutputBuffer(named: "pm")
-            let psBuf = try hFn.makeOutputBuffer(named: "ps")
-            let hBind = try hFn.prepareBinding(
-                inputs: ["x": hX],
-                outputs: ["logits": logitsBuf, "pm": pmBuf, "ps": psBuf]
+            let builtPrefill = PrefillEntry(
+                width: Self.prefillWidth,
+                x: pX,
+                cos: pCos,
+                sin: pSin,
+                valid: pValid,
+                selOut: pSelOut,
+                maskTargets: pMaskTargets,
+                chunkBindings: pBindings,
+                chunkOutputsY: pYChain,
+                chunkToNextCopy: pCopyTargets,
+                lastChunkY: pLastY,
+                convNew: pConvNew,
+                recOut: pRecOut,
+                kNew: pKNew,
+                vNew: pVNew
             )
 
-            builtTrees[T] = TreeEntry(
-                width: T,
-                x: xBuf,
-                cos: cosBuf,
-                sin: sinBuf,
-                anc: ancBuf,
-                tsel: tselBuf,
-                cmask: cmaskBuf,
-                clast: clastBuf,
-                chunkBindings: cBindings,
-                headBinding: hBind,
-                lastChunkY: lastY,
-                headInputX: hX,
-                needsCopyChunkToHead: needsCopy,
-                rowsOut: rowsMaps,
-                recOut: recOutMaps,
-                kNew: kNewMaps,
-                vNew: vNewMaps,
-                logits: logitsBuf,
-                pm: pmBuf,
-                ps: psBuf
+            // Head-alone binding using t2 (since head.aimodel has no t1 or p64).
+            // Reuses t2's output logit/pm/ps surfaces with its own tiny 4 KB x input buffer.
+            guard let t2Entry = builtTrees[2] else {
+                throw QwenTidyError.bufferLayoutMismatch("t2 tree entry missing.")
+            }
+            let hT2Fn = try headSess.function(named: "t2")
+            let hAloneX = try hT2Fn.makeInputBuffer(named: "x")
+            let hAloneBind = try hT2Fn.prepareBinding(
+                inputs: ["x": hAloneX],
+                outputs: [
+                    "logits": t2Entry.logits,
+                    "pm": t2Entry.pm,
+                    "ps": t2Entry.ps
+                ]
             )
+
+            self.tokenizer = tok
+            self.embedMatrix = emb
+            self.chunkLayouts = layouts
+            self.chunkSessions = sessions
+            self.headSession = headSess
+            self.maskBuffer = maskBuf
+            self.maskTargets = allMaskTargets
+            self.kvBuffers = kvBufs
+            self.convBuffers = convBufs
+            self.recBuffers = recBufs
+            self.treeEntries = builtTrees
+            self.prefillEntry = builtPrefill
+            self.headOnlyX = hAloneX
+            self.headOnlyBinding = hAloneBind
+            self.headOnlyLogits = t2Entry.logits
+            self.headOnlyPM = t2Entry.pm
+            self.loadedDirectory = modelDirectory
+            self.cachedPrefix = nil
+            resetState()
+
+            let totalLoadMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
+            DiagnosticsLog.shared.info("tidy", "Qwen3.5-0.8B Tidy ready in \(totalLoadMs) ms (maskTargets=\(allMaskTargets.count)).")
+        } catch {
+            let totalLoadMs = Int(((CFAbsoluteTimeGetCurrent() - loadStart) * 1000.0).rounded())
+            DiagnosticsLog.shared.error("tidy", "Qwen3.5-0.8B Tidy load failed after \(totalLoadMs) ms: \(error)")
+            unload()
+            throw error
         }
-
-        // Build p64 prefill entry.
-        let pFns = try sessions.map { try $0.function(named: "p64") }
-        let pX = try pFns[0].makeInputBuffer(named: "x")
-        let pCos = try pFns[0].makeInputBuffer(named: "cos")
-        let pSin = try pFns[0].makeInputBuffer(named: "sin")
-        let pValid = try pFns[0].makeInputBuffer(named: "valid")
-        let pSelOut = try pFns[0].makeInputBuffer(named: "sel_out")
-
-        var pYChain: [IOSurfaceBuffer] = []
-        for i in 0..<(layouts.count - 1) {
-            pYChain.append(try pFns[i + 1].makeInputBuffer(named: "x"))
-        }
-        let pLastY = try pFns[layouts.count - 1].makeOutputBuffer(named: "y")
-        pYChain.append(pLastY)
-
-        var pBindings: [CoreAIBinding] = []
-        var pConvNew: [[Int: IOSurfaceBuffer]] = []
-        var pRecOut: [[Int: IOSurfaceBuffer]] = []
-        var pKNew: [[Int: IOSurfaceBuffer]] = []
-        var pVNew: [[Int: IOSurfaceBuffer]] = []
-        for (i, layout) in layouts.enumerated() {
-            let fn = pFns[i]
-            var ins: [String: IOSurfaceBuffer] = [
-                "x": i == 0 ? pX : pYChain[i - 1],
-                "mask": maskBuf,
-                "cos": pCos,
-                "sin": pSin,
-                "valid": pValid,
-                "sel_out": pSelOut
-            ]
-            var outs: [String: IOSurfaceBuffer] = ["y": pYChain[i]]
-            var cnMap: [Int: IOSurfaceBuffer] = [:]
-            var roMap: [Int: IOSurfaceBuffer] = [:]
-            var knMap: [Int: IOSurfaceBuffer] = [:]
-            var vnMap: [Int: IOSurfaceBuffer] = [:]
-
-            for j in layout.gdnLayers {
-                ins["conv\(j)"] = convBufs[i][j]
-                ins["rec\(j)"] = recBufs[i][j]
-                let cn = try fn.makeOutputBuffer(named: "conv_new\(j)")
-                let ro = try fn.makeOutputBuffer(named: "rec_out\(j)")
-                outs["conv_new\(j)"] = cn
-                outs["rec_out\(j)"] = ro
-                cnMap[j] = cn
-                roMap[j] = ro
-            }
-            for j in layout.attLayers {
-                ins["k\(j)"] = kvBufs[i][j]?.k
-                ins["v\(j)"] = kvBufs[i][j]?.v
-                let kn = try fn.makeOutputBuffer(named: "k\(j)_new")
-                let vn = try fn.makeOutputBuffer(named: "v\(j)_new")
-                outs["k\(j)_new"] = kn
-                outs["v\(j)_new"] = vn
-                knMap[j] = kn
-                vnMap[j] = vn
-            }
-
-            pBindings.append(try fn.prepareBinding(inputs: ins, outputs: outs))
-            pConvNew.append(cnMap)
-            pRecOut.append(roMap)
-            pKNew.append(knMap)
-            pVNew.append(vnMap)
-        }
-
-        let builtPrefill = PrefillEntry(
-            width: Self.prefillWidth,
-            x: pX,
-            cos: pCos,
-            sin: pSin,
-            valid: pValid,
-            selOut: pSelOut,
-            chunkBindings: pBindings,
-            lastChunkY: pLastY,
-            convNew: pConvNew,
-            recOut: pRecOut,
-            kNew: pKNew,
-            vNew: pVNew
-        )
-
-        // Head-alone binding using t2 (since head.aimodel has no t1 or p64).
-        // Reuses t2's output logit/pm/ps surfaces with its own tiny 4 KB x input buffer.
-        guard let t2Entry = builtTrees[2] else {
-            throw QwenTidyError.bufferLayoutMismatch("t2 tree entry missing.")
-        }
-        let hT2Fn = try headSess.function(named: "t2")
-        let hAloneX = try hT2Fn.makeInputBuffer(named: "x")
-        let hAloneBind = try hT2Fn.prepareBinding(
-            inputs: ["x": hAloneX],
-            outputs: [
-                "logits": t2Entry.logits,
-                "pm": t2Entry.pm,
-                "ps": t2Entry.ps
-            ]
-        )
-
-        self.tokenizer = tok
-        self.embedMatrix = emb
-        self.chunkLayouts = layouts
-        self.chunkSessions = sessions
-        self.headSession = headSess
-        self.maskBuffer = maskBuf
-        self.kvBuffers = kvBufs
-        self.convBuffers = convBufs
-        self.recBuffers = recBufs
-        self.treeEntries = builtTrees
-        self.prefillEntry = builtPrefill
-        self.headOnlyX = hAloneX
-        self.headOnlyBinding = hAloneBind
-        self.headOnlyLogits = t2Entry.logits
-        self.headOnlyPM = t2Entry.pm
-        self.loadedDirectory = modelDirectory
-        self.cachedPrefix = nil
-        resetState()
         #else
         _ = modelDirectory
         _ = onStatus
@@ -846,6 +1105,7 @@ public final class QwenTidyEngine {
         headOnlyLogits = nil
         headOnlyPM = nil
         maskBuffer = nil
+        maskTargets.removeAll()
         kvBuffers.removeAll()
         convBuffers.removeAll()
         recBuffers.removeAll()
@@ -896,79 +1156,113 @@ public final class QwenTidyEngine {
         let headIDs = headText.isEmpty ? [] : tok.encode(headText, parseAddedTokens: false)
 
         guard promptIDs.count + 16 < Self.kvCapacity else {
-            throw QwenTidyError.contextOverflow(promptTokens: promptIDs.count, capacity: Self.kvCapacity)
+            let err = QwenTidyError.contextOverflow(promptTokens: promptIDs.count, capacity: Self.kvCapacity)
+            DiagnosticsLog.shared.error("tidy", err.localizedDescription)
+            throw err
         }
 
         var calls = 0
         var usedCache = false
 
         // Exact prefix seam verification (tokens around "\nSpoken:" can merge differently).
-        let seamMatches = !headIDs.isEmpty &&
-            promptIDs.count >= headIDs.count &&
-            Array(promptIDs.prefix(headIDs.count)) == headIDs
+        let seamMatches = Self.prefixSeamMatches(promptIDs: promptIDs, headIDs: headIDs)
 
-        if seamMatches {
-            if cachedPrefix?.presetID != preset.id || cachedPrefix?.headIDs != headIDs {
-                resetState()
-                let (_, feedCalls) = try await feed(headIDs)
-                calls += feedCalls
-                cachedPrefix = captureSnapshot(presetID: preset.id, headIDs: headIDs)
+        var out: [Int] = []
+        do {
+            if seamMatches {
+                if cachedPrefix?.presetID != preset.id || cachedPrefix?.headIDs != headIDs {
+                    invalidatePrefixCacheAndReset()
+                    DiagnosticsLog.shared.info(
+                        "tidy",
+                        "Prefix cache miss (preset=\(preset.id), headToks=\(headIDs.count)); prefilling prefix."
+                    )
+                    let (_, feedCalls) = try await feed(headIDs)
+                    calls += feedCalls
+                    cachedPrefix = captureSnapshot(presetID: preset.id, headIDs: headIDs)
+                } else {
+                    usedCache = true
+                    DiagnosticsLog.shared.debug(
+                        "tidy",
+                        "Prefix cache hit (preset=\(preset.id), headToks=\(headIDs.count))."
+                    )
+                }
+                if let snap = cachedPrefix {
+                    try restoreSnapshot(snap)
+                }
+                let suffix = Array(promptIDs[headIDs.count...])
+                if !suffix.isEmpty {
+                    let (nxt, feedCalls) = try await feed(suffix)
+                    lastArg = nxt
+                    calls += feedCalls
+                }
             } else {
-                usedCache = true
-            }
-            if let snap = cachedPrefix {
-                try restoreSnapshot(snap)
-            }
-            let suffix = Array(promptIDs[headIDs.count...])
-            if !suffix.isEmpty {
-                let (nxt, feedCalls) = try await feed(suffix)
+                // Critical: clear cachedPrefix so a later seamMatches call cannot restore stale rec/conv over overwritten KV rows.
+                invalidatePrefixCacheAndReset()
+                DiagnosticsLog.shared.info(
+                    "tidy",
+                    "Prefix cache cleared & bypassed (seam mismatch, preset=\(preset.id), headToks=\(headIDs.count), promptToks=\(promptIDs.count))."
+                )
+                let (nxt, feedCalls) = try await feed(promptIDs)
                 lastArg = nxt
                 calls += feedCalls
             }
-        } else {
-            resetState()
-            let (nxt, feedCalls) = try await feed(promptIDs)
-            lastArg = nxt
-            calls += feedCalls
-        }
 
-        // Greedy decoding with transcript-suffix draft tree verification (K + D <= 8).
-        var out: [Int] = [lastArg]
-        var known: [Int] = [lastArg]
-        let budget = min(maxNewTokens, max(16, rawIDs.count + 24), Self.kvCapacity - currentPos - Self.chainMax)
+            // Greedy decoding with transcript-suffix draft tree verification (K + D <= 8).
+            out = [lastArg]
+            var known: [Int] = [lastArg]
+            let budget = min(maxNewTokens, max(16, rawIDs.count + 24), Self.kvCapacity - currentPos - Self.chainMax)
 
-        while out.count < budget && currentPos + Self.chainMax <= Self.kvCapacity {
-            if out.contains(Self.eosTokenID) {
-                break
-            }
-            let tailDecoded = tok.decode(Array(out.suffix(8)), skipSpecialTokens: false)
-            if tailDecoded.contains(where: { $0.isNewline }) {
-                break
-            }
-            if Self.hasRunawayRepeat(out) {
-                break
-            }
+            while out.count < budget && currentPos + Self.chainMax <= Self.kvCapacity {
+                if out.contains(Self.eosTokenID) {
+                    break
+                }
+                let tailDecoded = tok.decode(Array(out.suffix(8)), skipSpecialTokens: false)
+                if tailDecoded.contains(where: { $0.isNewline }) {
+                    break
+                }
+                if Self.hasRunawayRepeat(out) {
+                    DiagnosticsLog.shared.warning(
+                        "tidy",
+                        "Runaway repeat detected at \(out.count) tokens (preset=\(preset.id)); stopping early."
+                    )
+                    break
+                }
 
-            let draftAllowance = min(Self.draftMax, Self.chainMax - known.count)
-            let draft = Self.buildDraftCandidates(out: out, rawIds: rawIDs, maxDraft: draftAllowance)
-            let preds = try await runTreeStep(known: known, draft: draft)
-            calls += 1
+                let draftAllowance = min(Self.draftMax, Self.chainMax - known.count)
+                let draft = Self.buildDraftCandidates(out: out, rawIds: rawIDs, maxDraft: draftAllowance)
+                let preds = try await runTreeStep(known: known, draft: draft)
+                calls += 1
 
-            var accepted = 0
-            while accepted < draft.count &&
-                    preds[accepted] == draft[accepted] &&
-                    draft[accepted] != Self.eosTokenID {
-                accepted += 1
+                var accepted = 0
+                while accepted < draft.count &&
+                        preds[accepted] == draft[accepted] &&
+                        draft[accepted] != Self.eosTokenID {
+                    accepted += 1
+                }
+                known = Array(draft[..<accepted]) + [preds[accepted]]
+                out.append(contentsOf: known)
             }
-            known = Array(draft[..<accepted]) + [preds[accepted]]
-            out.append(contentsOf: known)
+        } catch {
+            invalidatePrefixCacheAndReset()
+            DiagnosticsLog.shared.error("tidy", "Tidy failed (preset=\(preset.id), calls=\(calls)): \(error); cleared prefix cache.")
+            throw error
         }
 
         let filteredOut = out.prefix { $0 != Self.eosTokenID }
         let decoded = tok.decode(Array(filteredOut), skipSpecialTokens: true)
         let cleaned = Self.cleanOutputLine(decoded)
+        if cleaned.isEmpty {
+            DiagnosticsLog.shared.warning(
+                "tidy",
+                "Empty cleanup output after \(out.count) tokens (preset=\(preset.id)); falling back to normalized raw transcript."
+            )
+        }
         let final = cleaned.isEmpty ? normalizedRaw : cleaned
         let totalMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
+        DiagnosticsLog.shared.info(
+            "tidy",
+            "preset=\(preset.id) inChars=\(trimmedInput.count) outChars=\(final.count) genToks=\(out.count) calls=\(calls) prefixCache=\(usedCache) totalMs=\(totalMs)"
+        )
 
         return TidyResult(
             text: final,
@@ -1065,8 +1359,7 @@ public final class QwenTidyEngine {
         let n = nodes.count
         let width = n <= 2 ? 2 : 8
         guard let entry = treeEntries[width],
-              let emb = embedMatrix,
-              let maskBuf = maskBuffer else {
+              let emb = embedMatrix else {
             throw QwenTidyError.notLoaded
         }
         guard n > 0, n <= width else {
@@ -1085,15 +1378,21 @@ public final class QwenTidyEngine {
         let (cosBits, sinBits) = Self.buildRoPETables(positions: positions)
         writeMatrix2D(cosBits, rows: width, cols: Self.rotDim, into: entry.cos)
         writeMatrix2D(sinBits, rows: width, cols: Self.rotDim, into: entry.sin)
-        writeMask1D(Self.buildMask(position: currentPos), into: maskBuf)
+        let maskBits = Self.buildMask(position: currentPos)
+        for maskBuf in entry.maskTargets {
+            writeMask1D(maskBits, into: maskBuf)
+        }
 
         writeMatrix2D(controls.anc, rows: width, cols: width, into: entry.anc)
         writeTensor3D(controls.tsel, d0: Self.convRows, d1: width, d2: width + Self.convRows, into: entry.tsel)
         writeVector1D(controls.cmask, axis: 1, into: entry.cmask)
         writeVector1D(controls.clast, axis: 1, into: entry.clast)
 
-        for bind in entry.chunkBindings {
+        for (i, bind) in entry.chunkBindings.enumerated() {
             try await bind.run()
+            if let copyDst = entry.chunkToNextCopy[i] {
+                copyHiddenTensor(source: entry.chunkOutputsY[i], destination: copyDst, count: n)
+            }
         }
         if entry.needsCopyChunkToHead {
             copyHiddenTensor(source: entry.lastChunkY, destination: entry.headInputX, count: n)
@@ -1103,7 +1402,7 @@ public final class QwenTidyEngine {
         // Fast argmax over all n rows using pm.
         var predictions = [Int](repeating: 0, count: n)
         for r in 0..<n {
-            predictions[r] = fastArgmax(pmBuffer: entry.pm, logitsBuffer: entry.logits, row: r)
+            predictions[r] = try fastArgmax(pmBuffer: entry.pm, logitsBuffer: entry.logits, row: r)
         }
 
         // Commit state updates for rows 0..<commit.
@@ -1139,7 +1438,6 @@ public final class QwenTidyEngine {
     private func runPrefill(_ ids: [Int]) async throws -> Int {
         guard let entry = prefillEntry,
               let emb = embedMatrix,
-              let maskBuf = maskBuffer,
               let hX = headOnlyX,
               let hBind = headOnlyBinding,
               let hPM = headOnlyPM,
@@ -1164,19 +1462,28 @@ public final class QwenTidyEngine {
         let (cosBits, sinBits) = Self.buildRoPETables(positions: positions)
         writeMatrix2D(cosBits, rows: TP, cols: Self.rotDim, into: entry.cos)
         writeMatrix2D(sinBits, rows: TP, cols: Self.rotDim, into: entry.sin)
-        writeMask1D(Self.buildMask(position: currentPos), into: maskBuf)
+        let maskBits = Self.buildMask(position: currentPos)
+        for maskBuf in entry.maskTargets {
+            writeMask1D(maskBits, into: maskBuf)
+        }
 
         let (validBits, selOutBits) = Self.buildPrefillControls(n: n, width: TP)
         writeVector1D(validBits, axis: 1, into: entry.valid)
         writeMatrix2D(selOutBits, rows: Self.convRows, cols: TP + Self.convRows, into: entry.selOut)
 
-        for bind in entry.chunkBindings {
+        for (i, bind) in entry.chunkBindings.enumerated() {
             try await bind.run()
+            if let copyDst = entry.chunkToNextCopy[i] {
+                copyHiddenTensor(source: entry.chunkOutputsY[i], destination: copyDst, count: n)
+            }
         }
 
         // Copy final valid row y[0, :, 0, n - 1] into row 0 of head.t2's x buffer.
         copySingleHiddenRow(from: entry.lastChunkY, sourceTime: n - 1, to: hX, destTime: 0)
         try await hBind.run()
+
+        // Validate logits BEFORE committing prefilled state updates.
+        let nextToken = try fastArgmax(pmBuffer: hPM, logitsBuffer: hLogits, row: 0)
 
         // Commit all n prefilled rows.
         for (i, layout) in chunkLayouts.enumerated() {
@@ -1200,7 +1507,7 @@ public final class QwenTidyEngine {
             }
         }
         currentPos += n
-        return fastArgmax(pmBuffer: hPM, logitsBuffer: hLogits, row: 0)
+        return nextToken
     }
 
     // MARK: - Stride-Aware IOSurface Helpers
@@ -1464,46 +1771,75 @@ public final class QwenTidyEngine {
         pmBuffer: IOSurfaceBuffer,
         logitsBuffer: IOSurfaceBuffer,
         row r: Int
-    ) -> Int {
+    ) throws -> Int {
         let pmSR = pmBuffer.strides[0]
         let pmSP = pmBuffer.strides[1]
         let numParts = pmBuffer.shape[1]
 
-        var bestPart = 0
+        var bestPart: Int?
         var bestPartMax: Float = -.greatestFiniteMagnitude
+        var nonFinitePM = 0
         pmBuffer.withUnsafeBytes { raw in
             guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
             let rowOff = r * pmSR
             for p in 0..<numParts {
                 let val = Float16Codec.decode(ptr[rowOff + p * pmSP])
+                guard val.isFinite else {
+                    nonFinitePM += 1
+                    continue
+                }
                 if val > bestPartMax {
                     bestPartMax = val
                     bestPart = p
                 }
             }
         }
+        if nonFinitePM > 0 {
+            DiagnosticsLog.shared.warning("tidy", "Non-finite pm values (\(nonFinitePM)/\(numParts)) at row \(r).")
+        }
+        guard let chosenPart = bestPart else {
+            let detail = "All \(numParts) partition maxima non-finite at row \(r)."
+            DiagnosticsLog.shared.warning("tidy", detail)
+            throw QwenTidyError.nonFiniteLogits(detail)
+        }
 
         let lgSR = logitsBuffer.strides[0]
         let lgSV = logitsBuffer.strides[1]
         let vocabCount = logitsBuffer.shape[1]
         let pWidth = vocabCount / max(1, numParts)
-        let start = min(bestPart * pWidth, max(0, vocabCount - 1))
+        let start = min(chosenPart * pWidth, max(0, vocabCount - 1))
         let end = min(vocabCount, start + pWidth)
 
-        var bestIdx = start
+        var bestIdx: Int?
         var bestVal: Float = -.greatestFiniteMagnitude
+        var nonFiniteLogits = 0
         logitsBuffer.withUnsafeBytes { raw in
             guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
             let rowOff = r * lgSR
             for v in start..<end {
                 let val = Float16Codec.decode(ptr[rowOff + v * lgSV])
+                guard val.isFinite else {
+                    nonFiniteLogits += 1
+                    continue
+                }
                 if val > bestVal {
                     bestVal = val
                     bestIdx = v
                 }
             }
         }
-        return bestIdx
+        if nonFiniteLogits > 0 {
+            DiagnosticsLog.shared.warning(
+                "tidy",
+                "Non-finite logits (\(nonFiniteLogits)/\(end - start)) in part \(chosenPart) at row \(r)."
+            )
+        }
+        guard let chosenIdx = bestIdx else {
+            let detail = "All logits non-finite in part \(chosenPart) [\(start)..<\(end)] at row \(r)."
+            DiagnosticsLog.shared.warning("tidy", detail)
+            throw QwenTidyError.nonFiniteLogits(detail)
+        }
+        return chosenIdx
     }
     #endif
 }

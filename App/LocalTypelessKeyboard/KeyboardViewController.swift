@@ -66,9 +66,11 @@ final class KeyboardViewController: UIInputViewController {
     private var activeInsertedText: String = ""
     private var lastCommittedSessionID: String?
     private var lastInsertedLengthForUndo: Int = 0
+    private var openFailureMessage: String?
     private var pulseToggle: Bool = false
 
     private static let warmStaleThresholdSeconds: TimeInterval = 5.0
+    private static let readyAutoInsertMaxAgeSeconds: TimeInterval = 20.0
 
     // MARK: - Views
 
@@ -105,16 +107,21 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.surface
+        lastCommittedSessionID = bridge.readLastCommittedSessionID()
         buildInterface()
-        reloadFromBridge(allowInsertion: false)
+        reloadFromBridge(allowInsertion: false, isInitialAppear: true)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        openFailureMessage = nil
+        _ = bridge.refreshAppGroupStatus()
+        lastCommittedSessionID = bridge.readLastCommittedSessionID() ?? lastCommittedSessionID
         updatePreferredHeight()
         updateReturnKeyTitle()
         globeButton.isHidden = !needsInputModeSwitchKey
-        reloadFromBridge(allowInsertion: true)
+        publishKeyboardHeartbeat()
+        reloadFromBridge(allowInsertion: true, isInitialAppear: true)
         startObserving()
     }
 
@@ -129,6 +136,7 @@ final class KeyboardViewController: UIInputViewController {
         updateReturnKeyTitle()
         // If the user switches fields or moves focus externally, reset incremental replacement anchor.
         if latestState.phase != .listening && latestState.phase != .transcribing && latestState.phase != .tidying {
+            activeInsertionSessionID = nil
             activeInsertedText = ""
         }
     }
@@ -399,12 +407,12 @@ final class KeyboardViewController: UIInputViewController {
         stopObserving()
         stateObserver = bridge.observeStateChanges { [weak self] in
             Task { @MainActor [weak self] in
-                self?.reloadFromBridge(allowInsertion: true)
+                self?.reloadFromBridge(allowInsertion: true, isInitialAppear: false)
             }
         }
         // Gentle fallback poll for warm-session staleness detection & smooth updates.
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.reloadFromBridge(allowInsertion: true)
+            self?.reloadFromBridge(allowInsertion: true, isInitialAppear: false)
         }
         pulseTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
             self?.animateStatusPulseIfNeeded()
@@ -420,11 +428,14 @@ final class KeyboardViewController: UIInputViewController {
         pulseTimer = nil
     }
 
-    private func reloadFromBridge(allowInsertion: Bool) {
+    private func reloadFromBridge(allowInsertion: Bool, isInitialAppear: Bool) {
         let groupOK = bridge.appGroupStatus.isAvailable
         let fullAccess = hasFullAccess
 
-        if !fullAccess {
+        if let openFailureMessage {
+            bannerContainer.isHidden = false
+            bannerLabel.text = openFailureMessage
+        } else if !fullAccess {
             bannerContainer.isHidden = false
             bannerLabel.text = "Full Access is off — enable Settings → Keyboards → Local Typeless → Allow Full Access for live background dictation."
         } else if !groupOK {
@@ -445,11 +456,26 @@ final class KeyboardViewController: UIInputViewController {
         if let state = bridge.readState() {
             latestState = state
             if allowInsertion && fullAccess && groupOK {
-                applyTranscriptToProxyIfNeeded(state)
+                applyTranscriptToProxyIfNeeded(state, isInitialAppear: isInitialAppear)
             }
         }
 
         renderState()
+    }
+
+    private func publishKeyboardHeartbeat() {
+        let heartbeat = KeyboardHeartbeat(
+            lastSeenAt: Date(),
+            hasFullAccess: hasFullAccess,
+            lastCommittedSessionID: lastCommittedSessionID
+        )
+        bridge.writeKeyboardHeartbeat(heartbeat)
+    }
+
+    private func updateUndoButtonState() {
+        let enabled = lastInsertedLengthForUndo > 0
+        undoButton.isEnabled = enabled
+        undoButton.alpha = enabled ? 1.0 : 0.45
     }
 
     private var isHostWarm: Bool {
@@ -462,8 +488,7 @@ final class KeyboardViewController: UIInputViewController {
         let preset = availablePresets.first(where: { $0.id == activePresetID }) ?? PromptPreset.builtIn.first
         updatePillTitle(presetButton, title: shortPresetLabel(preset?.name ?? "EN"))
 
-        undoButton.isEnabled = lastInsertedLengthForUndo > 0
-        undoButton.alpha = lastInsertedLengthForUndo > 0 ? 1.0 : 0.45
+        updateUndoButtonState()
 
         switch latestState.phase {
         case .listening:
@@ -587,19 +612,43 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Transcript Auto-Insertion & Deduplication
 
-    private func applyTranscriptToProxyIfNeeded(_ state: DictationState) {
+    private func applyTranscriptToProxyIfNeeded(_ state: DictationState, isInitialAppear: Bool) {
+        if state.phase == .idle || state.phase == .error {
+            if activeInsertionSessionID != nil && !activeInsertedText.isEmpty {
+                if state.lastOutcome?.kind == .cancelled {
+                    for _ in 0..<activeInsertedText.count {
+                        textDocumentProxy.deleteBackward()
+                    }
+                    lastInsertedLengthForUndo = 0
+                }
+                activeInsertionSessionID = nil
+                activeInsertedText = ""
+                updateUndoButtonState()
+            }
+            return
+        }
+
         guard !state.sessionID.isEmpty else { return }
 
         if state.phase == .ready {
             guard state.sessionID != lastCommittedSessionID else { return }
+            if isInitialAppear {
+                let age = Date().timeIntervalSince(state.updatedAt)
+                if age > Self.readyAutoInsertMaxAgeSeconds {
+                    return
+                }
+            }
             let textToInsert = state.finalText.isEmpty ? state.rawTranscript : state.finalText
             guard !textToInsert.isEmpty else { return }
 
             replaceActiveText(with: textToInsert)
             lastCommittedSessionID = state.sessionID
+            bridge.writeLastCommittedSessionID(state.sessionID)
+            publishKeyboardHeartbeat()
             lastInsertedLengthForUndo = textToInsert.count
             activeInsertionSessionID = nil
             activeInsertedText = ""
+            updateUndoButtonState()
             return
         }
 
@@ -626,6 +675,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         activeInsertedText = newText
         lastInsertedLengthForUndo = newText.count
+        updateUndoButtonState()
     }
 
     // MARK: - Actions
@@ -644,6 +694,8 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func handleVoiceBarTap() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        openFailureMessage = nil
+        publishKeyboardHeartbeat()
 
         if latestState.phase == .error || !hasFullAccess || !bridge.appGroupStatus.isAvailable || !isHostWarm {
             openHostApp(SharedConstants.dictateURL)
@@ -651,7 +703,11 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         let cmd = DictationCommand(action: .toggle)
-        bridge.writeCommand(cmd)
+        guard bridge.writeCommand(cmd) else {
+            openFailureMessage = "Could not send command to host app. Tap again to open Local Typeless."
+            showBannerImmediately(openFailureMessage!)
+            return
+        }
         // Optimistic feedback while host app transitions state.
         voiceSubtitleLabel.text = latestState.phase == .listening ? "Stopping..." : "Starting..."
     }
@@ -668,8 +724,8 @@ final class KeyboardViewController: UIInputViewController {
         updatePillTitle(presetButton, title: shortPresetLabel(next.name))
         if hasFullAccess && bridge.appGroupStatus.isAvailable {
             bridge.writeSettings(latestSettings)
+            bridge.writeCommand(DictationCommand(action: .setPreset, presetID: next.id))
         }
-        bridge.writeCommand(DictationCommand(action: .setPreset, presetID: next.id))
     }
 
     @objc private func handlePasteLast() {
@@ -683,9 +739,9 @@ final class KeyboardViewController: UIInputViewController {
         guard let text = candidate, !text.isEmpty else { return }
         textDocumentProxy.insertText(text)
         lastInsertedLengthForUndo = text.count
+        activeInsertionSessionID = nil
         activeInsertedText = ""
-        undoButton.isEnabled = true
-        undoButton.alpha = 1.0
+        updateUndoButtonState()
     }
 
     @objc private func handleUndoInsert() {
@@ -695,9 +751,9 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.deleteBackward()
         }
         lastInsertedLengthForUndo = 0
+        activeInsertionSessionID = nil
         activeInsertedText = ""
-        undoButton.isEnabled = false
-        undoButton.alpha = 0.45
+        updateUndoButtonState()
     }
 
     @objc private func handleNextKeyboard() {
@@ -706,21 +762,27 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func handleSpace() {
         textDocumentProxy.insertText(" ")
+        activeInsertionSessionID = nil
         activeInsertedText = ""
+        lastInsertedLengthForUndo = 0
+        updateUndoButtonState()
     }
 
     @objc private func handleReturn() {
         textDocumentProxy.insertText("\n")
+        activeInsertionSessionID = nil
         activeInsertedText = ""
+        lastInsertedLengthForUndo = 0
+        updateUndoButtonState()
     }
 
     @objc private func handleDeleteTap() {
         textDocumentProxy.deleteBackward()
+        activeInsertionSessionID = nil
         activeInsertedText = ""
         if lastInsertedLengthForUndo > 0 {
             lastInsertedLengthForUndo -= 1
-            undoButton.isEnabled = lastInsertedLengthForUndo > 0
-            undoButton.alpha = lastInsertedLengthForUndo > 0 ? 1.0 : 0.45
+            updateUndoButtonState()
         }
     }
 
@@ -729,8 +791,14 @@ final class KeyboardViewController: UIInputViewController {
         case .began:
             stopDeleteRepeat()
             deleteRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
-                self?.textDocumentProxy.deleteBackward()
-                self?.activeInsertedText = ""
+                guard let self else { return }
+                self.textDocumentProxy.deleteBackward()
+                self.activeInsertionSessionID = nil
+                self.activeInsertedText = ""
+                if self.lastInsertedLengthForUndo > 0 {
+                    self.lastInsertedLengthForUndo -= 1
+                    self.updateUndoButtonState()
+                }
             }
         case .ended, .cancelled, .failed:
             stopDeleteRepeat()
@@ -763,17 +831,32 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Responder-Chain URL Opening
 
+    private func showBannerImmediately(_ message: String) {
+        bannerContainer.isHidden = false
+        bannerLabel.text = message
+        updatePreferredHeight()
+    }
+
     private func openHostApp(_ url: URL) {
         var responder: UIResponder? = self
         let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
         let legacySelector = NSSelectorFromString("openURL:")
 
+        let completion: @convention(block) (Bool) -> Void = { [weak self] success in
+            DispatchQueue.main.async {
+                guard let self, !success else { return }
+                let message = "Couldn't open Local Typeless automatically. Open the app manually to start dictation."
+                self.openFailureMessage = message
+                self.showBannerImmediately(message)
+            }
+        }
+
         while let current = responder {
             if current.responds(to: modernSelector) {
-                typealias OpenURLFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+                typealias OpenURLFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, (@convention(block) (Bool) -> Void)?) -> Void
                 if let imp = current.method(for: modernSelector) {
                     let fn = unsafeBitCast(imp, to: OpenURLFunc.self)
-                    fn(current, modernSelector, url as NSURL, [:], nil)
+                    fn(current, modernSelector, url as NSURL, [:], completion)
                     return
                 }
             }
@@ -784,6 +867,19 @@ final class KeyboardViewController: UIInputViewController {
             responder = current.next
         }
 
-        extensionContext?.open(url, completionHandler: nil)
+        if let extensionContext {
+            extensionContext.open(url, completionHandler: { [weak self] success in
+                DispatchQueue.main.async {
+                    guard let self, !success else { return }
+                    let message = "Couldn't open Local Typeless automatically. Open the app manually to start dictation."
+                    self.openFailureMessage = message
+                    self.showBannerImmediately(message)
+                }
+            })
+        } else {
+            let message = "Couldn't open Local Typeless automatically. Open the app manually to start dictation."
+            openFailureMessage = message
+            showBannerImmediately(message)
+        }
     }
 }

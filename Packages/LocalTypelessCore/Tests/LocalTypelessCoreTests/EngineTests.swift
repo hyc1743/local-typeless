@@ -284,6 +284,167 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(uncertain.alternatives.map(\.tokenID), [0, 1, 3])
     }
 
+    func testASRResultDefaultsAndExplicitTelemetryFields() {
+        let defaultResult = ASRTranscriptionResult(
+            rawText: "hello",
+            detectedLanguage: "English",
+            tokenIDs: [10, 11],
+            alternatives: [],
+            totalMs: 42,
+            encoderCacheHits: 1,
+            reusedPromptRows: 4,
+            decoderCalls: 2
+        )
+        XCTAssertEqual(defaultResult.rawOutputTokenIDs, [])
+        XCTAssertFalse(defaultResult.hadNonFiniteLogits)
+        XCTAssertEqual(defaultResult.encoderMs, 0)
+        XCTAssertEqual(defaultResult.decoderMs, 0)
+
+        let populated = ASRTranscriptionResult(
+            rawText: "你好",
+            detectedLanguage: "Chinese",
+            tokenIDs: [200],
+            fullTokenIDs: [11528, 151704, 200],
+            alternatives: [],
+            encoderMs: 120,
+            totalMs: 310,
+            encoderCacheHits: 0,
+            reusedPromptRows: 0,
+            decoderCalls: 3,
+            rawOutputTokenIDs: [11528, 151704, 200],
+            hadNonFiniteLogits: true,
+            decoderMs: 185
+        )
+        XCTAssertEqual(populated.rawOutputTokenIDs, [11528, 151704, 200])
+        XCTAssertTrue(populated.hadNonFiniteLogits)
+        XCTAssertEqual(populated.encoderMs, 120)
+        XCTAssertEqual(populated.decoderMs, 185)
+    }
+
+    func testASRInspectShardsGuardsNaNAndInf() {
+        let mixed = QwenASREngine.inspectShards(
+            shards: [[.nan, .infinity, 1.5, -.infinity], [2.5, .nan, -1.0, 2.0]],
+            shardSize: 4,
+            computeTopK: true,
+            topK: 3,
+            minProb: 0.025,
+            confidenceThreshold: 0.9
+        )
+        XCTAssertEqual(mixed.argmaxID, 4)
+        XCTAssertTrue(mixed.hadNonFinite)
+        XCTAssertEqual(mixed.nonFiniteCount, 4)
+        XCTAssertEqual(mixed.minFinite ?? 999, -1.0, accuracy: 1e-5)
+        XCTAssertEqual(mixed.maxFinite ?? -999, 2.5, accuracy: 1e-5)
+        XCTAssertEqual(mixed.alternatives.map(\.tokenID), [4, 7, 2])
+
+        let argmaxOnly = QwenASREngine.inspectShards(
+            shards: [[.nan, 0.2], [1.7, .infinity]],
+            shardSize: 2,
+            computeTopK: false
+        )
+        XCTAssertEqual(argmaxOnly.argmaxID, 2)
+        XCTAssertTrue(argmaxOnly.hadNonFinite)
+        XCTAssertEqual(argmaxOnly.nonFiniteCount, 2)
+
+        let allNaN = QwenASREngine.inspectShards(
+            shards: [[.nan, .nan], [.infinity, -.infinity]],
+            shardSize: 2,
+            computeTopK: true,
+            topK: 3
+        )
+        XCTAssertNil(allNaN.argmaxID)
+        XCTAssertTrue(allNaN.hadNonFinite)
+        XCTAssertEqual(allNaN.nonFiniteCount, 4)
+        XCTAssertNil(allNaN.minFinite)
+        XCTAssertNil(allNaN.maxFinite)
+
+        let topKAllNaN = QwenASREngine.topKFromShards(
+            shards: [[.nan, .nan], [.nan, .nan]],
+            shardSize: 2,
+            topK: 2
+        )
+        XCTAssertEqual(topKAllNaN.argmaxID, QwenASREngine.endoftextID)
+        XCTAssertTrue(topKAllNaN.alternatives.isEmpty)
+    }
+
+    func testASRPrefixCacheCommitAndClearInvariant() {
+        let engine = QwenASREngine()
+        XCTAssertEqual(engine.cachedPromptRowCount, 0)
+        engine.commitPromptPrefix(embeddings: [UInt16](repeating: 1, count: 16), rows: 4)
+        XCTAssertEqual(engine.cachedPromptRowCount, 4)
+        engine.clearPromptPrefixCache()
+        XCTAssertEqual(engine.cachedPromptRowCount, 0)
+    }
+
+    func testTensorSpecLayoutMismatchValidation() {
+        let spec = TensorSpec(
+            name: "x",
+            scalarType: .float16,
+            shape: [1, 2048, 1, 64],
+            preferredStrides: [131_072, 64, 64, 1],
+            minimumByteCount: 262_144,
+            hasDynamicShape: false
+        )
+        XCTAssertNil(
+            spec.layoutMismatchDescription(
+                context: "chunk1: input 'x'",
+                scalarType: .float16,
+                shape: [1, 2048, 1, 64],
+                strides: [131_072, 64, 64, 1]
+            )
+        )
+        let strideErr = spec.layoutMismatchDescription(
+            context: "chunk1: input 'x'",
+            scalarType: .float16,
+            shape: [1, 2048, 1, 64],
+            strides: [163_840, 80, 80, 1]
+        )
+        XCTAssertNotNil(strideErr)
+        XCTAssertTrue(strideErr?.contains("[131072, 64, 64, 1]") ?? false)
+        XCTAssertTrue(strideErr?.contains("[163840, 80, 80, 1]") ?? false)
+
+        let scalarErr = spec.layoutMismatchDescription(
+            context: "chunk1: input 'x'",
+            scalarType: .float32,
+            shape: [1, 2048, 1, 64],
+            strides: [131_072, 64, 64, 1]
+        )
+        XCTAssertNotNil(scalarErr)
+
+        let shapeErr = spec.layoutMismatchDescription(
+            context: "chunk1: input 'x'",
+            scalarType: .float16,
+            shape: [1, 1024, 1, 64],
+            strides: [131_072, 64, 64, 1]
+        )
+        XCTAssertNotNil(shapeErr)
+
+        let dynamicSpec = TensorSpec(
+            name: "dyn",
+            scalarType: .float16,
+            shape: [1, 64],
+            preferredStrides: [80, 1],
+            minimumByteCount: 160,
+            hasDynamicShape: true
+        )
+        XCTAssertNotNil(
+            dynamicSpec.layoutMismatchDescription(
+                context: "fn: input 'dyn'",
+                scalarType: .float16,
+                shape: [1, 32],
+                strides: [64, 1]
+            )
+        )
+        XCTAssertNil(
+            dynamicSpec.layoutMismatchDescription(
+                context: "fn: input 'dyn'",
+                scalarType: .float16,
+                shape: [1, 32],
+                strides: [80, 1]
+            )
+        )
+    }
+
     // MARK: - QwenTidyEngine Pure Logic Tests
 
     func testTidyTreeControlTensorsLinearChainAndPadding() {
@@ -358,6 +519,30 @@ final class EngineTests: XCTestCase {
         let logits: [Float] = [0, 5, 0, 1, 9.5, 3, 0, 0, 0, 0, 0, 0]
         // Part 1 owns indices 3..<6; max is index 4 (value 9.5).
         XCTAssertEqual(QwenTidyEngine.fastArgmaxFromPartMax(pmRow: pm, logitsRow: logits, partWidth: 3), 4)
+
+        // NaN in pm[0] must not poison argmax into always choosing part 0.
+        let nanPM: [Float] = [.nan, 2.0, .infinity, 4.0]
+        let nanLogits: [Float] = [9, 9, 9, 0, 2.0, 0, .nan, .nan, .nan, 1.0, .nan, 4.0]
+        XCTAssertEqual(try? QwenTidyEngine.checkedFastArgmaxFromPartMax(pmRow: nanPM, logitsRow: nanLogits, partWidth: 3), 11)
+
+        // All non-finite partition maxima or winning-partition logits must throw.
+        XCTAssertThrowsError(try QwenTidyEngine.checkedFastArgmaxFromPartMax(pmRow: [.nan, .infinity], logitsRow: [1, 2, 3, 4], partWidth: 2))
+        XCTAssertThrowsError(try QwenTidyEngine.checkedFastArgmaxFromPartMax(pmRow: [1.0, 5.0], logitsRow: [1, 2, .nan, .infinity], partWidth: 2))
+        XCTAssertEqual(QwenTidyEngine.fastArgmaxFromPartMax(pmRow: [.nan, .nan], logitsRow: [.nan, .nan], partWidth: 1), QwenTidyEngine.eosTokenID)
+    }
+
+    func testTidyPrefixSeamAndCacheInvalidation() {
+        XCTAssertTrue(QwenTidyEngine.prefixSeamMatches(promptIDs: [1, 2, 3, 4], headIDs: [1, 2]))
+        XCTAssertFalse(QwenTidyEngine.prefixSeamMatches(promptIDs: [1, 9, 3, 4], headIDs: [1, 2]))
+        XCTAssertFalse(QwenTidyEngine.prefixSeamMatches(promptIDs: [1, 2], headIDs: []))
+        XCTAssertFalse(QwenTidyEngine.prefixSeamMatches(promptIDs: [1], headIDs: [1, 2]))
+
+        let engine = QwenTidyEngine()
+        XCTAssertFalse(engine.hasCachedPrefix)
+        engine.seedPrefixCacheForTesting(presetID: "default", headIDs: [1, 2, 3])
+        XCTAssertTrue(engine.hasCachedPrefix)
+        engine.invalidatePrefixCacheAndReset()
+        XCTAssertFalse(engine.hasCachedPrefix)
     }
 
     func testTidyRunawayRepeatAndCleanOutputLine() {

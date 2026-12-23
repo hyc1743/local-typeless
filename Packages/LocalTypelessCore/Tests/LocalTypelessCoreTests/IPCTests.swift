@@ -36,6 +36,9 @@ final class IPCTests: XCTestCase {
         XCTAssertEqual(SharedConstants.commandFileName, "command.json")
         XCTAssertEqual(SharedConstants.historyFileName, "history.json")
         XCTAssertEqual(SharedConstants.settingsFileName, "settings.json")
+        XCTAssertEqual(SharedConstants.keyboardHeartbeatFileName, "keyboard.json")
+        XCTAssertEqual(SharedConstants.lastCommittedSessionFileName, "last_committed_session.json")
+        XCTAssertEqual(SharedConstants.lastCommittedSessionKey, "localtypeless.keyboard.lastCommittedSessionID")
     }
 
     // MARK: - AppGroupResolver
@@ -172,6 +175,10 @@ final class IPCTests: XCTestCase {
             PromptPreset.builtIn.map(\.id),
             ["en_clean", "bilingual_clean", "zh_clean", "zh_concise", "off"]
         )
+        for preset in PromptPreset.builtIn {
+            XCTAssertFalse(preset.localizedSubtitle.isEmpty)
+            XCTAssertLessThanOrEqual(preset.localizedSubtitle.count, 20)
+        }
 
         for preset in PromptPreset.builtIn where preset.enabled {
             XCTAssertTrue(
@@ -217,6 +224,12 @@ final class IPCTests: XCTestCase {
 
     func testDictationStateJSONRoundTripAndBackwardCompat() throws {
         let now = Date(timeIntervalSince1970: 1_797_918_083.5)
+        let outcome = DictationOutcome(
+            kind: .tooQuiet,
+            message: "Audio too quiet",
+            detail: "peak=0.004 rms=0.001",
+            timestamp: now
+        )
         let state = DictationState(
             phase: .ready,
             sessionID: "sess-1",
@@ -239,7 +252,9 @@ final class IPCTests: XCTestCase {
             ],
             updatedAt: now,
             memoryAvailableMB: 1420,
-            asrOnlyMode: false
+            asrOnlyMode: false,
+            lastOutcome: outcome,
+            keyboardLastSeenAt: now.addingTimeInterval(-1.25)
         )
 
         let encoder = DictationBridge.makeEncoder()
@@ -247,8 +262,17 @@ final class IPCTests: XCTestCase {
         let data = try encoder.encode(state)
         let decoded = try decoder.decode(DictationState.self, from: data)
         XCTAssertEqual(decoded, state)
+        XCTAssertEqual(decoded.lastOutcome, outcome)
+        XCTAssertEqual(decoded.keyboardLastSeenAt, now.addingTimeInterval(-1.25))
         XCTAssertTrue(decoded.isHeartbeatFresh(referenceDate: now.addingTimeInterval(2.0)))
         XCTAssertFalse(decoded.isHeartbeatFresh(referenceDate: now.addingTimeInterval(6.0)))
+
+        // All outcome kinds round-trip cleanly.
+        for kind in DictationOutcomeKind.allCases {
+            let sample = DictationOutcome(kind: kind, message: kind.rawValue, detail: nil, timestamp: now)
+            let roundTripped = try decoder.decode(DictationOutcome.self, from: encoder.encode(sample))
+            XCTAssertEqual(roundTripped, sample)
+        }
 
         // Minimal legacy payload defaults gracefully.
         let minimal = Data("{\"phase\":\"listening\"}".utf8)
@@ -256,6 +280,8 @@ final class IPCTests: XCTestCase {
         XCTAssertEqual(legacyDecoded.phase, .listening)
         XCTAssertEqual(legacyDecoded.selectedPresetID, PromptPreset.defaultID)
         XCTAssertFalse(legacyDecoded.asrOnlyMode)
+        XCTAssertNil(legacyDecoded.lastOutcome)
+        XCTAssertNil(legacyDecoded.keyboardLastSeenAt)
     }
 
     func testDictationCommandHistoryAndSettingsRoundTrip() throws {
@@ -383,5 +409,194 @@ final class IPCTests: XCTestCase {
         let savedSettings = SharedSettings(selectedPresetID: "en_clean")
         XCTAssertTrue(fallbackBridge.writeSettings(savedSettings))
         XCTAssertEqual(fallbackBridge.readSettings(), savedSettings)
+
+        XCTAssertNil(noOpBridge.readKeyboardHeartbeat())
+        XCTAssertFalse(noOpBridge.writeKeyboardHeartbeat(KeyboardHeartbeat(hasFullAccess: true)))
+        XCTAssertNil(noOpBridge.readLastCommittedSessionID())
+        XCTAssertFalse(noOpBridge.writeLastCommittedSessionID("sess-noop"))
+
+        XCTAssertTrue(fallbackBridge.writeLastCommittedSessionID("sess-defaults"))
+        XCTAssertEqual(fallbackBridge.readLastCommittedSessionID(), "sess-defaults")
+        XCTAssertNotNil(defaults.data(forKey: SharedConstants.lastCommittedSessionKey))
+    }
+
+    func testKeyboardHeartbeatAndLastCommittedSessionRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LocalTypelessKeyboardIPCTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let resolver = AppGroupResolver(
+            mobileProvisionDataProvider: { nil },
+            infoPlistGroupProvider: { "group.test.localtypeless" },
+            fallbackGroupID: "group.test.fallback",
+            containerURLProvider: { id in
+                id == "group.test.localtypeless" ? tempDir : nil
+            }
+        )
+        let bridge = DictationBridge(resolver: resolver, fallbackDefaults: nil)
+
+        XCTAssertNil(bridge.readKeyboardHeartbeat())
+        XCTAssertNil(bridge.readLastCommittedSessionID())
+
+        let seenAt = Date(timeIntervalSince1970: 1_797_918_200.25)
+        let heartbeat = KeyboardHeartbeat(
+            lastSeenAt: seenAt,
+            hasFullAccess: true,
+            lastCommittedSessionID: "sess-hb-1"
+        )
+        XCTAssertTrue(bridge.writeKeyboardHeartbeat(heartbeat))
+        let decodedHeartbeat = try XCTUnwrap(bridge.readKeyboardHeartbeat())
+        XCTAssertEqual(decodedHeartbeat, heartbeat)
+
+        // Falls back to heartbeat's lastCommittedSessionID until explicit persistence overrides it.
+        XCTAssertEqual(bridge.readLastCommittedSessionID(), "sess-hb-1")
+
+        XCTAssertTrue(bridge.writeLastCommittedSessionID("sess-explicit-2"))
+        XCTAssertEqual(bridge.readLastCommittedSessionID(), "sess-explicit-2")
+
+        // Writing a heartbeat without session ID does not clobber explicit persistence.
+        let laterHeartbeat = KeyboardHeartbeat(lastSeenAt: seenAt.addingTimeInterval(5), hasFullAccess: true)
+        XCTAssertTrue(bridge.writeKeyboardHeartbeat(laterHeartbeat))
+        XCTAssertEqual(bridge.readLastCommittedSessionID(), "sess-explicit-2")
+
+        // Explicit empty string clears instead of resurrecting an older heartbeat value.
+        XCTAssertTrue(bridge.writeKeyboardHeartbeat(heartbeat))
+        XCTAssertTrue(bridge.writeLastCommittedSessionID(""))
+        XCTAssertNil(bridge.readLastCommittedSessionID())
+    }
+
+    func testRefreshAppGroupStatusAndConcurrentHistoryAppend() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LocalTypelessRefreshIPCTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class ContainerBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var url: URL?
+
+            func get() -> URL? { lock.withLock { url } }
+            func set(_ newValue: URL?) { lock.withLock { url = newValue } }
+        }
+
+        let box = ContainerBox()
+        let resolver = AppGroupResolver(
+            mobileProvisionDataProvider: { nil },
+            infoPlistGroupProvider: { "group.test.dynamic" },
+            fallbackGroupID: "group.test.fallback",
+            containerURLProvider: { id in
+                id == "group.test.dynamic" ? box.get() : nil
+            }
+        )
+        let bridge = DictationBridge(resolver: resolver, fallbackDefaults: nil)
+        XCTAssertFalse(bridge.isSharedContainerAvailable)
+        XCTAssertEqual(bridge.appGroupStatus.source, .unavailable)
+
+        box.set(tempDir)
+        let refreshed = bridge.refreshAppGroupStatus()
+        XCTAssertTrue(refreshed.isAvailable)
+        XCTAssertEqual(refreshed.source, .infoPlist)
+        XCTAssertEqual(refreshed.resolvedGroupID, "group.test.dynamic")
+        XCTAssertEqual(refreshed.containerURL, tempDir)
+        XCTAssertEqual(bridge.appGroupStatus, refreshed)
+        XCTAssertTrue(bridge.isSharedContainerAvailable)
+
+        let total = 24
+        DispatchQueue.concurrentPerform(iterations: total) { idx in
+            let item = DictationHistoryItem(rawText: "raw-\(idx)", finalText: "final-\(idx)")
+            _ = bridge.appendHistoryItem(item, maxCount: 50)
+        }
+        let saved = bridge.readHistory()
+        XCTAssertEqual(saved.count, total)
+        XCTAssertEqual(Set(saved.map(\.rawText)).count, total)
+    }
+
+    // MARK: - DiagnosticsLog
+
+    func testDiagnosticsLogRingBufferFormattingClearAndNotification() throws {
+        let center = NotificationCenter()
+        let log = DiagnosticsLog(maxEntries: 250, mirrorToOSLog: false, notificationCenter: center)
+        XCTAssertEqual(DiagnosticsLog.defaultMaxEntries, 250)
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let notifications = CounterBox()
+        let observer = center.addObserver(
+            forName: DiagnosticsLog.didAppendNotification,
+            object: log,
+            queue: nil
+        ) { _ in
+            notifications.increment()
+        }
+        defer { center.removeObserver(observer) }
+
+        XCTAssertEqual(log.formattedReport(), "")
+        XCTAssertTrue(log.formattedReport(header: "Device: iPhone").contains("(empty)"))
+
+        let fixedDate = Date(timeIntervalSince1970: 1_797_918_123.456)
+        let sampleEntry = DiagnosticEntry(
+            timestamp: fixedDate,
+            level: .warning,
+            category: "audio",
+            message: "quiet clip"
+        )
+        let pattern = #"^\d{2}:\d{2}:\d{2}\.\d{3} \| WRN \| audio \| quiet clip$"#
+        XCTAssertNotNil(sampleEntry.formattedLine.range(of: pattern, options: .regularExpression))
+        XCTAssertEqual(DiagnosticLevel.debug.shortTag, "DBG")
+        XCTAssertEqual(DiagnosticLevel.info.shortTag, "INF")
+        XCTAssertEqual(DiagnosticLevel.warning.shortTag, "WRN")
+        XCTAssertEqual(DiagnosticLevel.error.shortTag, "ERR")
+
+        for i in 0..<260 {
+            log.info("cat", "msg-\(i)")
+        }
+        let snap = log.snapshot()
+        XCTAssertEqual(snap.count, 250)
+        XCTAssertEqual(snap.first?.message, "msg-10")
+        XCTAssertEqual(snap.last?.message, "msg-259")
+        XCTAssertEqual(log.count, 250)
+        XCTAssertEqual(notifications.get(), 260)
+
+        let report = log.formattedReport(header: "Build: 0.1.1")
+        XCTAssertTrue(report.hasPrefix("Build: 0.1.1\n\n--- Diagnostics Log (250 entries) ---\n"))
+        XCTAssertTrue(report.contains(" | INF | cat | msg-259"))
+
+        log.debug("d", "dbg")
+        log.warning("w", "wrn")
+        log.error("e", "err")
+        XCTAssertEqual(log.snapshot().suffix(3).map(\.level), [.debug, .warning, .error])
+
+        log.clear()
+        XCTAssertEqual(log.count, 0)
+        XCTAssertEqual(log.snapshot(), [])
+        XCTAssertEqual(log.formattedReport(), "")
+        XCTAssertEqual(notifications.get(), 264)
+    }
+
+    func testDiagnosticsLogThreadSafety() {
+        let log = DiagnosticsLog(maxEntries: 250, mirrorToOSLog: false, notificationCenter: NotificationCenter())
+        DispatchQueue.concurrentPerform(iterations: 400) { idx in
+            switch idx % 4 {
+            case 0:
+                log.debug("t", "d-\(idx)")
+            case 1:
+                log.info("t", "i-\(idx)")
+            case 2:
+                log.warning("t", "w-\(idx)")
+            default:
+                log.error("t", "e-\(idx)")
+            }
+            if idx % 20 == 0 {
+                _ = log.snapshot()
+            }
+            if idx % 50 == 0 {
+                _ = log.formattedReport(header: "hdr")
+            }
+        }
+        XCTAssertEqual(log.count, 250)
+        XCTAssertEqual(log.snapshot().count, 250)
     }
 }

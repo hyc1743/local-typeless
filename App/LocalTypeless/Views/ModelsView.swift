@@ -6,7 +6,17 @@ struct ModelsView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     @State private var customMirrorURL = ""
     @State private var showCustomMirror = false
+    @State private var mirrorValidationError: String?
+    @State private var lastStandardMirrorURL: String = SharedConstants.huggingFaceBaseURL
+    @State private var expandedErrorKinds: Set<ModelKind> = []
     @State private var pendingDeleteKind: ModelKind?
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useGB, .useMB]
+        formatter.countStyle = .decimal
+        return formatter
+    }()
 
     var body: some View {
         NavigationStack {
@@ -28,6 +38,8 @@ struct ModelsView: View {
                 if base != SharedConstants.huggingFaceBaseURL && base != SharedConstants.huggingFaceMirrorBaseURL {
                     showCustomMirror = true
                     customMirrorURL = base
+                } else {
+                    lastStandardMirrorURL = base
                 }
             }
             .confirmationDialog(
@@ -65,12 +77,12 @@ struct ModelsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(formatBytes(coordinator.availableDiskBytes) + " Available")
+                    Text(Self.formatBytes(coordinator.availableDiskBytes) + " Available")
                         .font(.subheadline.weight(.semibold))
                     Text(
                         coordinator.diskSpaceIsLow
                             ? "Keep ≥15 GB free so iOS does not evict the Core AI ANE compile cache."
-                            : "Combined models: ~3.00 GiB + on-device ANE cache."
+                            : "Combined models: ~3.22 GB + on-device ANE cache."
                     )
                     .font(.caption)
                     .foregroundStyle(coordinator.diskSpaceIsLow ? LTTheme.amber : .secondary)
@@ -96,6 +108,7 @@ struct ModelsView: View {
         let spec = ModelManifest.spec(for: kind)
         let installed = coordinator.installedModels.contains(kind)
         let downloading = coordinator.isDownloading(kind)
+        let paused = coordinator.isDownloadPaused(kind)
         let progress = coordinator.downloadProgress[kind]
         let installedSize = coordinator.installedBytes[kind] ?? 0
         let roleBadge = kind == .asr ? "Required · Speech Recognition" : "Optional · Spoken Cleanup"
@@ -119,7 +132,7 @@ struct ModelsView: View {
                                 .padding(.vertical, 3)
                                 .background(roleColor.opacity(0.13), in: Capsule())
 
-                            Text(formatBytes(spec.totalBytes))
+                            Text(Self.formatBytes(spec.totalBytes))
                                 .font(.caption2.monospacedDigit().weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
@@ -127,51 +140,106 @@ struct ModelsView: View {
 
                     Spacer()
 
-                    statusIcon(installed: installed, downloading: downloading, hasError: progress?.errorMessage != nil)
+                    statusIcon(
+                        installed: installed,
+                        downloading: downloading,
+                        paused: paused,
+                        hasError: progress?.errorMessage != nil
+                    )
                 }
 
-                if let progress, downloading || progress.isVerifying || progress.errorMessage != nil {
+                if let progress, downloading || paused || progress.isVerifying || progress.errorMessage != nil {
                     VStack(alignment: .leading, spacing: 6) {
                         let fraction = progress.totalBytes > 0
                             ? min(1.0, Double(progress.completedBytes) / Double(progress.totalBytes))
                             : 0.0
 
                         ProgressView(value: fraction)
-                            .tint(progress.errorMessage != nil ? LTTheme.coral : roleColor)
+                            .tint(
+                                progress.errorMessage != nil
+                                    ? LTTheme.coral
+                                    : (paused ? LTTheme.amber : roleColor)
+                            )
 
-                        HStack {
-                            if let err = progress.errorMessage {
+                        if let err = progress.errorMessage {
+                            let isExpanded = expandedErrorKinds.contains(kind)
+                            VStack(alignment: .leading, spacing: 6) {
                                 Text(err)
                                     .font(.caption2)
                                     .foregroundStyle(LTTheme.coral)
-                                    .lineLimit(2)
-                            } else if progress.isVerifying {
-                                Text("Verifying SHA-256 checksums...")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("\(progress.fileName) · \(progress.completedFiles)/\(progress.totalFiles)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                    .lineLimit(isExpanded ? nil : 3)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                HStack(spacing: 12) {
+                                    Button(isExpanded ? "Show Less" : "Expand") {
+                                        if isExpanded {
+                                            expandedErrorKinds.remove(kind)
+                                        } else {
+                                            expandedErrorKinds.insert(kind)
+                                        }
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.borderless)
+
+                                    Button {
+                                        coordinator.copyText(err, label: "Error copied")
+                                    } label: {
+                                        Label("Copy", systemImage: "doc.on.doc")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
                             }
-                            Spacer()
-                            if progress.bytesPerSecond > 0 && downloading {
-                                Text(formatBytes(Int64(progress.bytesPerSecond)) + "/s")
-                                    .font(.caption2.monospacedDigit())
+                            .padding(8)
+                            .background(LTTheme.coral.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if isExpanded {
+                                    expandedErrorKinds.remove(kind)
+                                } else {
+                                    expandedErrorKinds.insert(kind)
+                                }
+                            }
+                        } else if progress.isVerifying {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Verifying SHA-256…")
+                                    .font(.caption2.weight(.medium))
                                     .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            HStack {
+                                if paused {
+                                    Text("Paused · \(progress.completedFiles)/\(progress.totalFiles)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(LTTheme.amber)
+                                        .lineLimit(1)
+                                } else {
+                                    Text("\(progress.fileName) · \(progress.completedFiles)/\(progress.totalFiles)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if progress.bytesPerSecond > 0 && downloading {
+                                    Text(Self.formatBytes(Int64(progress.bytesPerSecond)) + "/s")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
 
-                        if downloading {
-                            Text("\(formatBytes(progress.completedBytes)) / \(formatBytes(progress.totalBytes))")
+                        if downloading || paused {
+                            Text("\(Self.formatBytes(progress.completedBytes)) / \(Self.formatBytes(progress.totalBytes))")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
                 } else if installed {
                     HStack {
-                        Label("Installed (\(formatBytes(installedSize)))", systemImage: "checkmark.circle.fill")
+                        Label("Installed (\(Self.formatBytes(installedSize)))", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(LTTheme.emerald)
                         Spacer()
@@ -203,32 +271,33 @@ struct ModelsView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button {
+                            expandedErrorKinds.remove(kind)
                             coordinator.startDownload(kind)
                         } label: {
                             Label(
-                                progress?.errorMessage != nil ? "Retry Download" : "Download",
-                                systemImage: "arrow.down.circle.fill"
+                                paused ? "Resume" : (progress?.errorMessage != nil ? "Retry Download" : "Download"),
+                                systemImage: paused ? "play.fill" : "arrow.down.circle.fill"
                             )
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(roleColor)
+                        .tint(paused ? LTTheme.amber : roleColor)
                     }
                 }
             }
             .padding(.vertical, 4)
         } footer: {
             if kind == .asr {
-                Text("2.14 GiB · Up to ~18s single clip KV cache · Auto-language + top-K alternatives.")
+                Text("2.30 GB · Up to ~18s single clip KV cache · Auto-language + top-K alternatives.")
             } else {
-                Text("0.86 GiB · Spoken filler removal, self-correction & punctuation cleanup on ANE (59–103ms).")
+                Text("0.92 GB · Spoken filler removal, self-correction & punctuation cleanup on ANE (59–103ms).")
             }
         }
     }
 
     @ViewBuilder
-    private func statusIcon(installed: Bool, downloading: Bool, hasError: Bool) -> some View {
+    private func statusIcon(installed: Bool, downloading: Bool, paused: Bool, hasError: Bool) -> some View {
         if downloading {
             ProgressView()
         } else if installed {
@@ -239,6 +308,10 @@ struct ModelsView: View {
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.title3)
                 .foregroundStyle(LTTheme.coral)
+        } else if paused {
+            Image(systemName: "pause.circle.fill")
+                .font(.title3)
+                .foregroundStyle(LTTheme.amber)
         } else {
             Image(systemName: "icloud.and.arrow.down")
                 .font(.title3)
@@ -249,40 +322,75 @@ struct ModelsView: View {
     // MARK: - Download Source
 
     private var downloadSourceSection: some View {
-        Section("Download Source") {
+        Section {
             sourceRow(title: "Hugging Face", subtitle: "huggingface.co", url: SharedConstants.huggingFaceBaseURL)
             sourceRow(title: "HF Mirror (China)", subtitle: "hf-mirror.com", url: SharedConstants.huggingFaceMirrorBaseURL)
 
             Toggle("Custom Mirror URL", isOn: $showCustomMirror)
                 .font(.subheadline)
                 .onChange(of: showCustomMirror) { _, enabled in
+                    mirrorValidationError = nil
                     if !enabled {
-                        coordinator.updateSettings { $0.hfMirrorBaseURL = SharedConstants.huggingFaceBaseURL }
+                        coordinator.updateSettings { $0.hfMirrorBaseURL = lastStandardMirrorURL }
+                    } else if customMirrorURL.isEmpty {
+                        let base = coordinator.settings.hfMirrorBaseURL
+                        if base != SharedConstants.huggingFaceBaseURL && base != SharedConstants.huggingFaceMirrorBaseURL {
+                            customMirrorURL = base
+                        }
                     }
                 }
 
             if showCustomMirror {
-                HStack {
-                    TextField("https://mirror.example.com", text: $customMirrorURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.footnote.monospaced())
-                    Button("Apply") {
-                        let trimmed = customMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.hasPrefix("http") {
-                            coordinator.updateSettings { $0.hfMirrorBaseURL = trimmed }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        TextField("https://mirror.example.com", text: $customMirrorURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.footnote.monospaced())
+                            .onChange(of: customMirrorURL) { _, _ in
+                                mirrorValidationError = nil
+                            }
+                        Button("Apply") {
+                            applyCustomMirrorURL()
                         }
+                        .font(.caption.weight(.semibold))
                     }
-                    .font(.caption.weight(.semibold))
+
+                    if let mirrorValidationError {
+                        Text(mirrorValidationError)
+                            .font(.caption2)
+                            .foregroundStyle(LTTheme.coral)
+                    }
                 }
             }
+        } header: {
+            Text("Download Source")
         }
+    }
+
+    private func applyCustomMirrorURL() {
+        let trimmed = customMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host,
+              !host.isEmpty else {
+            mirrorValidationError = "Enter a valid http:// or https:// mirror URL (prior source kept)."
+            return
+        }
+        mirrorValidationError = nil
+        customMirrorURL = trimmed
+        coordinator.updateSettings { $0.hfMirrorBaseURL = trimmed }
+        coordinator.showToast("Custom mirror applied")
     }
 
     private func sourceRow(title: String, subtitle: String, url: String) -> some View {
         let selected = !showCustomMirror && coordinator.settings.hfMirrorBaseURL == url
         return Button {
+            mirrorValidationError = nil
+            lastStandardMirrorURL = url
             showCustomMirror = false
             coordinator.updateSettings { $0.hfMirrorBaseURL = url }
         } label: {
@@ -331,10 +439,7 @@ struct ModelsView: View {
         }
     }
 
-    private func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useGB, .useMB]
-        formatter.countStyle = .binary
-        return formatter.string(fromByteCount: max(0, bytes))
+    private static func formatBytes(_ bytes: Int64) -> String {
+        byteFormatter.string(fromByteCount: max(0, bytes))
     }
 }

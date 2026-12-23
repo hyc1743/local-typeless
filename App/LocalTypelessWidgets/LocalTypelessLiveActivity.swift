@@ -58,7 +58,7 @@ struct LocalTypelessLiveActivity: Widget {
                                 .background(accentColor(for: context.state.phase), in: Capsule())
                             }
 
-                            Link(destination: SharedConstants.settingsURL) {
+                            Link(destination: SharedConstants.dictateURL) {
                                 Text("Open App")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.75))
@@ -141,7 +141,8 @@ struct LocalTypelessLiveActivity: Widget {
         case .listening: return "Listening"
         case .transcribing: return "Transcribing"
         case .tidying: return "Tidying"
-        case .ready: return "Copied"
+        case .ready:
+            return state.previewText.localizedCaseInsensitiveContains("copied") ? "Copied" : "Ready"
         case .error: return "Error"
         }
     }
@@ -177,7 +178,7 @@ struct LocalTypelessLiveActivity: Widget {
         case .tidying:
             return "Polishing phrasing locally..."
         case .ready:
-            return "Transcript ready and copied."
+            return "Transcript ready."
         case .error:
             return "Something went wrong. Tap to inspect."
         }
@@ -274,7 +275,7 @@ private struct LockScreenLiveActivityView: View {
         case .listening: return "Listening..."
         case .transcribing: return "Transcribing speech..."
         case .tidying: return "Tidying transcript..."
-        case .ready: return "Copied to clipboard"
+        case .ready: return "Transcript ready"
         case .error: return "Dictation error"
         }
     }

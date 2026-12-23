@@ -2,7 +2,6 @@ import SwiftUI
 
 struct OnboardingView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
-    @Environment(\.dismiss) private var dismiss
     @State private var page = 0
 
     var body: some View {
@@ -24,7 +23,7 @@ struct OnboardingView: View {
                     tint: LTTheme.cyan,
                     step: "STEP 1 OF 3",
                     title: "Download Local Models",
-                    body: "Fetch Qwen3-ASR-1.7B (2.14 GiB) and optional Qwen3.5-0.8B (0.86 GiB) directly to your device. Everything runs privately on the Neural Engine."
+                    body: "Fetch Qwen3-ASR-1.7B (2.30 GB) and optional Qwen3.5-0.8B (0.92 GB) directly to your device. Everything runs privately on the Neural Engine."
                 )
                 .tag(0)
 
@@ -110,6 +109,5 @@ struct OnboardingView: View {
 
     private func finish() {
         coordinator.completeOnboarding()
-        dismiss()
     }
 }

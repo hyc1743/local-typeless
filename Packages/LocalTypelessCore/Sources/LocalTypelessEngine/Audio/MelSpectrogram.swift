@@ -144,10 +144,18 @@ public final class MelSpectrogram: @unchecked Sendable {
         let frameCount = samples.count / hop
         guard frameCount > 0, !samples.isEmpty else { return ([], 0) }
 
+        // Sanitize non-finite samples before reflect-padding and DFT so NaN/Inf cannot poison the spectrogram.
+        var hasNonFinite = false
+        for s in samples where !s.isFinite {
+            hasNonFinite = true
+            break
+        }
+        let cleanSamples: [Float] = hasNonFinite ? samples.map { $0.isFinite ? $0 : 0 } : samples
+
         // Reflect-pad by `pad` samples on each side (safe even for very short arrays).
-        let paddedCount = samples.count + 2 * pad
+        let paddedCount = cleanSamples.count + 2 * pad
         var padded = [Float](repeating: 0, count: paddedCount)
-        samples.withUnsafeBufferPointer { src in
+        cleanSamples.withUnsafeBufferPointer { src in
             guard let srcBase = src.baseAddress else { return }
             let count = src.count
             for i in 0..<pad {
@@ -217,11 +225,13 @@ public final class MelSpectrogram: @unchecked Sendable {
             vDSP_Length(nFreqs)
         )
 
-        // Clamp floor to 1e-10, apply log10, track global maximum.
+        // Clamp floor to 1e-10 (sanitizing non-finite entries), apply log10, track global maximum.
         let floorVal: Float = 1e-10
-        var globalMax: Float = -.greatestFiniteMagnitude
+        let floorLog: Float = log10f(floorVal)
+        var globalMax: Float = floorLog
         for i in 0..<melCount {
-            let clamped = max(melT[i], floorVal)
+            let raw = melT[i]
+            let clamped = raw.isFinite ? max(raw, floorVal) : floorVal
             let logged = log10f(clamped)
             melT[i] = logged
             if logged > globalMax {
@@ -232,7 +242,7 @@ public final class MelSpectrogram: @unchecked Sendable {
         // Whisper normalization: clamp to [globalMax - 8.0, globalMax], then (x + 4.0) / 4.0.
         let minAllowed = globalMax - 8.0
         for i in 0..<melCount {
-            let v = max(melT[i], minAllowed)
+            let v = melT[i].isFinite ? max(melT[i], minAllowed) : minAllowed
             melT[i] = (v + 4.0) * 0.25
         }
 

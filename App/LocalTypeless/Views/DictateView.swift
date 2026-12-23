@@ -11,25 +11,47 @@ struct DictateView: View {
 
     private var pipeline: VoicePipeline { coordinator.pipeline }
 
+    private var hasTranscript: Bool {
+        !coordinator.displayedText.isEmpty || !pipeline.rawTranscript.isEmpty
+    }
+
+    private var activeNonSuccessOutcome: DictationOutcome? {
+        guard let outcome = coordinator.lastOutcome ?? pipeline.lastOutcome,
+              outcome.kind != .success else {
+            return nil
+        }
+        return outcome
+    }
+
+    private var shouldShowTranscriptCard: Bool {
+        hasTranscript || (activeNonSuccessOutcome == nil && pipeline.errorMessage?.isEmpty == false)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
                     statusBanner
+                        .padding(.horizontal, 16)
 
                     presetCarousel
 
                     heroOrbSection
+                        .padding(.horizontal, 16)
 
-                    if !coordinator.displayedText.isEmpty || !pipeline.rawTranscript.isEmpty || pipeline.errorMessage != nil {
+                    if shouldShowTranscriptCard {
                         transcriptCard
+                            .padding(.horizontal, 16)
+                    } else {
+                        statusOutcomeCard
+                            .padding(.horizontal, 16)
                     }
 
                     if !coordinator.history.isEmpty {
                         recentHistorySection
+                            .padding(.horizontal, 16)
                     }
                 }
-                .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 28)
             }
@@ -41,21 +63,11 @@ struct DictateView: View {
                     Button {
                         coordinator.toggleWarmSession()
                     } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(pipeline.isWarm ? LTTheme.emerald : LTTheme.amber)
-                                .frame(width: 7, height: 7)
-                            Text(pipeline.isWarm ? "Warm" : "Cold")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            (pipeline.isWarm ? LTTheme.emerald : LTTheme.amber).opacity(0.14),
-                            in: Capsule()
-                        )
+                        Image(systemName: pipeline.isWarm ? "flame.fill" : "snowflake")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(pipeline.isWarm ? LTTheme.emerald : LTTheme.amber)
                     }
-                    .buttonStyle(.plain)
+                    .accessibilityLabel(pipeline.isWarm ? "Pause warm session" : "Warm Neural Engine")
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -100,28 +112,44 @@ struct DictateView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(LTTheme.phaseColor(pipeline.phase, isWarm: pipeline.isWarm))
-                        .frame(width: 7, height: 7)
+                HStack(spacing: 7) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(pipeline.isWarm ? LTTheme.emerald : LTTheme.amber)
+                            .frame(width: 6, height: 6)
+                        Text(pipeline.isWarm ? "Warm" : "Cold")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(pipeline.isWarm ? LTTheme.emerald : LTTheme.amber)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        (pipeline.isWarm ? LTTheme.emerald : LTTheme.amber).opacity(0.14),
+                        in: Capsule()
+                    )
+
                     Text(statusSummaryText)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Spacer()
+
+                    Spacer(minLength: 4)
+
                     if pipeline.memoryAvailableMB > 0 {
-                        Text("\(pipeline.memoryAvailableMB) MB free")
+                        Text("\(pipeline.memoryAvailableMB) MB")
                             .font(.caption2.monospacedDigit().weight(.medium))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     if let remaining = coordinator.warmRemainingSeconds, pipeline.isWarm {
                         Text("· \(remaining / 60)m")
                             .font(.caption2.monospacedDigit().weight(.medium))
                             .foregroundStyle(LTTheme.emerald)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
                 .background(LTTheme.cardBackground, in: Capsule())
             }
         }
@@ -132,15 +160,21 @@ struct DictateView: View {
             return compiling
         }
         if coordinator.settings.asrOnlyMode {
-            return pipeline.isASRLoaded ? "ASR-only mode · ANE loaded" : "ASR-only mode"
+            return pipeline.isASRLoaded ? "ASR-only · ANE loaded" : "ASR-only mode"
+        }
+        if !coordinator.settings.autoTidyEnabled {
+            return pipeline.isASRLoaded ? "ASR loaded · Auto-tidy off" : "Auto-tidy off"
         }
         if pipeline.isWarm {
-            return "ANE warm · Keyboard stays in-app"
+            return "ANE warm · Keyboard ready"
         }
         if pipeline.isASRLoaded && pipeline.isTidyLoaded {
-            return "ASR + Tidy loaded on ANE"
+            return "ASR + Tidy loaded"
         }
-        return "Tap mic to capture on Neural Engine"
+        if pipeline.isASRLoaded {
+            return "ASR loaded on ANE"
+        }
+        return "On-device Neural Engine"
     }
 
     // MARK: - Preset Carousel
@@ -156,12 +190,15 @@ struct DictateView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(preset.name)
                                 .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
                             if !preset.localizedSubtitle.isEmpty {
                                 Text(preset.localizedSubtitle)
                                     .font(.caption2)
-                                    .opacity(isSelected ? 0.85 : 0.7)
+                                    .lineLimit(1)
+                                    .opacity(isSelected ? 0.88 : 0.72)
                             }
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(isSelected ? .white : .primary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -177,8 +214,8 @@ struct DictateView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 2)
         }
+        .contentMargins(.horizontal, 16, for: .scrollContent)
     }
 
     // MARK: - Hero Voice Orb
@@ -206,6 +243,7 @@ struct DictateView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
             }
 
             if pipeline.phase == .listening {
@@ -245,45 +283,193 @@ struct DictateView: View {
         }
     }
 
+    // MARK: - Empty / Outcome Status Card (Never Blank Void)
+
+    private var statusOutcomeCard: some View {
+        let outcome = coordinator.lastOutcome ?? pipeline.lastOutcome
+        return Group {
+            if let outcome, outcome.kind != .success {
+                let tint = outcomeColor(outcome.kind)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: outcomeIcon(outcome.kind))
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(tint)
+                            .padding(.top, 1)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(outcomeTitle(outcome.kind))
+                                .font(.subheadline.weight(.semibold))
+                            Text(outcome.message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let err = pipeline.errorMessage,
+                               !err.isEmpty,
+                               err != outcome.message,
+                               !(outcome.detail?.contains(err) ?? false) {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(LTTheme.coral)
+                                    .textSelection(.enabled)
+                            }
+                            if let detail = outcome.detail, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    if let stats = pipeline.lastCaptureStats {
+                        Text(formatCaptureStats(stats))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LTTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    HStack(spacing: 10) {
+                        actionChip(title: "Copy Log", systemImage: "doc.on.doc") {
+                            coordinator.copyDiagnosticsReport()
+                        }
+
+                        actionChip(title: "Details", systemImage: "stethoscope") {
+                            coordinator.openDiagnosticsLog()
+                        }
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LTTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(tint.opacity(0.28), lineWidth: 0.9)
+                )
+            } else {
+                HStack(spacing: 12) {
+                    Image(systemName: pipeline.phase == .listening ? "waveform.circle.fill" : "lock.shield.fill")
+                        .font(.title3)
+                        .foregroundStyle(pipeline.phase == .listening ? LTTheme.coral : LTTheme.indigo)
+                    Text(
+                        pipeline.phase == .listening
+                            ? (pipeline.audioLevel <= 0.0005
+                                ? "Waiting for microphone signal…"
+                                : "Listening — live preview will appear as you speak.")
+                            : "Tap the orb and speak — audio stays on your iPhone"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(14)
+                .background(LTTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.8)
+                )
+            }
+        }
+    }
+
+    private func outcomeTitle(_ kind: DictationOutcomeKind) -> String {
+        switch kind {
+        case .success: return "Done"
+        case .noAudioReceived: return "No Audio Received"
+        case .tooShort: return "Recording Too Short"
+        case .tooQuiet: return "Audio Too Quiet"
+        case .emptyASR: return "No Speech Detected"
+        case .cancelled: return "Cancelled"
+        case .failed: return "Dictation Failed"
+        }
+    }
+
+    private func outcomeIcon(_ kind: DictationOutcomeKind) -> String {
+        switch kind {
+        case .success: return "checkmark.circle.fill"
+        case .noAudioReceived: return "mic.slash.fill"
+        case .tooShort: return "timer"
+        case .tooQuiet: return "speaker.slash.fill"
+        case .emptyASR: return "text.badge.xmark"
+        case .cancelled: return "xmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func outcomeColor(_ kind: DictationOutcomeKind) -> Color {
+        switch kind {
+        case .success: return LTTheme.emerald
+        case .cancelled: return .secondary
+        case .tooShort, .tooQuiet, .emptyASR: return LTTheme.amber
+        case .noAudioReceived, .failed: return LTTheme.coral
+        }
+    }
+
+    private func formatCaptureStats(_ stats: AudioCaptureStats) -> String {
+        String(
+            format: "%.1f s · peak %.3f · rms %.3f · taps %d",
+            stats.durationSeconds,
+            stats.peak,
+            stats.rms,
+            stats.tapCallbackCount
+        )
+    }
+
     // MARK: - Transcript Card (Raw vs Tidied + Word Alternatives)
 
     private var transcriptCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Picker("View", selection: Binding(
-                    get: { coordinator.showRawComparison },
-                    set: { value in
-                        coordinator.updateSettings { $0.showRawComparison = value }
+        let alternatives = coordinator.activeAlternatives.isEmpty ? pipeline.alternatives : coordinator.activeAlternatives
+        return VStack(alignment: .leading, spacing: 12) {
+            if hasTranscript {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        cleanRawPicker
+                        Spacer(minLength: 8)
+                        latencyBadges
                     }
-                )) {
-                    Text("整理后").tag(false)
-                    Text("原文对照").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 190)
 
-                Spacer()
-
-                if pipeline.lastASRMs > 0 {
-                    MetricBadge(label: "ASR", value: "\(pipeline.lastASRMs)ms", tint: LTTheme.cyan)
-                }
-                if pipeline.lastTidyMs > 0 {
-                    MetricBadge(label: "Tidy", value: "\(pipeline.lastTidyMs)ms", tint: LTTheme.violet)
+                    VStack(alignment: .leading, spacing: 8) {
+                        cleanRawPicker
+                        latencyBadges
+                    }
                 }
             }
 
             if let err = pipeline.errorMessage, !err.isEmpty {
-                Label(err, systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote)
-                    .foregroundStyle(LTTheme.coral)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(LTTheme.coral.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(LTTheme.coral)
+                        .textSelection(.enabled)
+
+                    if let stats = pipeline.lastCaptureStats, !hasTranscript {
+                        Text(formatCaptureStats(stats))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if !hasTranscript {
+                        HStack(spacing: 10) {
+                            actionChip(title: "Copy Log", systemImage: "doc.on.doc") {
+                                coordinator.copyDiagnosticsReport()
+                            }
+                            actionChip(title: "Details", systemImage: "stethoscope") {
+                                coordinator.openDiagnosticsLog()
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LTTheme.coral.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
             }
 
-            if coordinator.showRawComparison && !pipeline.rawTranscript.isEmpty {
+            if hasTranscript && coordinator.showRawComparison && !pipeline.rawTranscript.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("原文 (RAW)")
+                    Text("RAW")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text(pipeline.rawTranscript)
@@ -294,7 +480,7 @@ struct DictateView: View {
                         .padding(10)
                         .background(LTTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 12))
 
-                    Text("整理后 (TIDIED)")
+                    Text("TIDIED")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(LTTheme.indigo)
                         .padding(.top, 2)
@@ -310,8 +496,7 @@ struct DictateView: View {
             }
 
             // Interactive top-K uncertain word alternatives
-            if pipeline.alternatives.contains(where: { $0.count > 1 }) {
-                let alternatives = pipeline.alternatives
+            if hasTranscript && alternatives.contains(where: { $0.count > 1 }) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Tap uncertain words to swap")
                         .font(.caption2.weight(.medium))
@@ -376,33 +561,36 @@ struct DictateView: View {
                 }
             }
 
-            Divider()
+            if hasTranscript {
+                Divider()
 
-            // Quick Actions Row
-            HStack(spacing: 10) {
-                actionChip(title: "Copy", systemImage: "doc.on.doc") {
-                    coordinator.copyText(coordinator.displayedText)
-                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        actionChip(title: "Copy", systemImage: "doc.on.doc") {
+                            coordinator.copyText(coordinator.displayedText)
+                        }
 
-                if !coordinator.displayedText.isEmpty {
-                    ShareLink(item: coordinator.displayedText) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(LTTheme.elevatedSurface, in: Capsule())
+                        if !coordinator.displayedText.isEmpty {
+                            ShareLink(item: coordinator.displayedText) {
+                                Label("Share", systemImage: "square.and.arrow.up")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(LTTheme.elevatedSurface, in: Capsule())
+                            }
+                            .foregroundStyle(.primary)
+                        }
+
+                        actionChip(title: "Re-tidy", systemImage: "sparkles") {
+                            Task { await coordinator.reTidyCurrentTranscript() }
+                        }
+
+                        actionChip(title: "Save", systemImage: "bookmark") {
+                            coordinator.saveDisplayedTextToHistory()
+                        }
                     }
-                    .foregroundStyle(.primary)
-                }
-
-                actionChip(title: "Re-tidy", systemImage: "sparkles") {
-                    Task { await coordinator.reTidyCurrentTranscript() }
-                }
-
-                Spacer()
-
-                actionChip(title: "Save", systemImage: "bookmark") {
-                    coordinator.saveDisplayedTextToHistory()
                 }
             }
         }
@@ -414,10 +602,39 @@ struct DictateView: View {
         )
     }
 
+    private var cleanRawPicker: some View {
+        Picker("View", selection: Binding(
+            get: { coordinator.showRawComparison },
+            set: { value in
+                coordinator.updateSettings { $0.showRawComparison = value }
+            }
+        )) {
+            Text("Clean").tag(false)
+            Text("Raw").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 148)
+    }
+
+    private var latencyBadges: some View {
+        HStack(spacing: 6) {
+            if pipeline.lastASRMs > 0 {
+                MetricBadge(label: "ASR", value: "\(pipeline.lastASRMs)ms", tint: LTTheme.cyan)
+                    .fixedSize()
+            }
+            if pipeline.lastTidyMs > 0 {
+                MetricBadge(label: "Tidy", value: "\(pipeline.lastTidyMs)ms", tint: LTTheme.violet)
+                    .fixedSize()
+            }
+        }
+    }
+
     private func actionChip(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(LTTheme.elevatedSurface, in: Capsule())

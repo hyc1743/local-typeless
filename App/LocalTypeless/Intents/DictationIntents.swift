@@ -6,11 +6,13 @@ extension Notification.Name {
     static let localTypelessIntentCommand = Notification.Name("com.localtypeless.intentCommand")
 }
 
-private func dispatchIntentCommand(_ action: DictationCommandAction) {
+@discardableResult
+private func dispatchIntentCommand(_ action: DictationCommandAction) -> Bool {
     let command = DictationCommand(action: action)
     let bridge = DictationBridge()
-    bridge.writeCommand(command)
+    let wrote = bridge.writeCommand(command)
     NotificationCenter.default.post(name: .localTypelessIntentCommand, object: command)
+    return wrote
 }
 
 struct StartDictationIntent: AppIntent {
@@ -29,9 +31,18 @@ struct StopDictationIntent: AppIntent {
     static var description = IntentDescription("Stop recording, tidy text on Neural Engine, and copy the result.")
     static var openAppWhenRun: Bool = false
 
-    func perform() async throws -> some IntentResult {
-        dispatchIntentCommand(.stop)
-        return .result()
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let bridge = DictationBridge()
+        let state = bridge.readState()
+        let isWarmOrListening = state?.isHeartbeatFresh() == true || state?.phase == .listening
+        guard isWarmOrListening else {
+            return .result(dialog: "Local Typeless isn't warm or listening right now. Open the app to start or stop dictation.")
+        }
+        let wrote = dispatchIntentCommand(.stop)
+        if !wrote && !bridge.isSharedContainerAvailable {
+            return .result(dialog: "Sent stop signal to the active app session. If nothing happens, open Local Typeless.")
+        }
+        return .result(dialog: "Stopping dictation and tidying on-device.")
     }
 }
 
